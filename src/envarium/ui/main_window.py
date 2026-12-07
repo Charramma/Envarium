@@ -45,6 +45,7 @@ class MainWindow(QMainWindow):
         self._config = config
         self.setWindowTitle("Envarium")
         self.resize(1320, 860)
+        self.setMinimumSize(1080, 720)
 
         self._runner = BackgroundRunner(self)
         self._palette = palette_for(config.theme)
@@ -76,7 +77,7 @@ class MainWindow(QMainWindow):
 
         content = QWidget()
         content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(16, 14, 16, 14)
+        content_layout.setContentsMargins(20, 16, 20, 16)
         content_layout.setSpacing(12)
         content_layout.addWidget(self._stack, 1)
         content_layout.addWidget(self._run_log_panel)

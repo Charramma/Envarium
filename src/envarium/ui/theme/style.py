@@ -35,8 +35,11 @@ QLabel#AppSubtitle, QLabel#StatusLabel, QLabel#EmptyHint, QLabel#Hint,
 QLabel#DetailKey, QLabel#VersionLabel {
     color: $text_secondary;
 }
+QLabel#StatusLabel[error="true"] {
+    color: $danger;
+}
 QLabel#PageTitle {
-    font-size: 20px;
+    font-size: 22px;
     font-weight: 600;
 }
 QLabel#DetailTitle {
@@ -44,7 +47,7 @@ QLabel#DetailTitle {
     font-weight: 600;
 }
 QLabel#EmptyTitle {
-    font-size: 15px;
+    font-size: 17px;
     font-weight: 600;
 }
 QLabel#DetailValue {
@@ -64,17 +67,19 @@ QDialog, QMessageBox, QProgressDialog {
 QPushButton[nav="true"] {
     background: transparent;
     border: none;
+    border-left: 3px solid transparent;
     border-radius: 6px;
     color: $text;
-    padding: 9px 12px;
+    padding: 9px 12px 9px 9px;
     text-align: left;
 }
 QPushButton[nav="true"]:hover {
     background: $hover;
 }
 QPushButton[nav="true"]:checked {
-    background: $accent_soft;
-    color: $accent;
+    background: $selection;
+    border-left: 3px solid $accent;
+    color: $text;
     font-weight: 600;
 }
 QPushButton {
@@ -87,16 +92,33 @@ QPushButton {
 QPushButton:hover {
     background: $hover;
 }
+QPushButton:focus {
+    border: 2px solid $accent;
+    padding: 5px 13px;
+}
+QPushButton[nav="true"]:focus {
+    border: none;
+    border-left: 3px solid $accent;
+    padding: 9px 12px 9px 9px;
+}
 QPushButton:disabled {
     color: $text_secondary;
 }
 QPushButton#Primary {
     background: $accent;
     border: none;
-    color: #ffffff;
+    color: $on_accent;
 }
 QPushButton#Primary:hover {
     background: $accent_hover;
+}
+QPushButton#Primary:focus {
+    border: 2px solid $on_accent;
+    padding: 4px 12px;
+}
+QPushButton#Primary:disabled {
+    background: $accent_soft;
+    color: $text_secondary;
 }
 QPushButton#Danger {
     background: transparent;
@@ -105,6 +127,10 @@ QPushButton#Danger {
 }
 QPushButton#Danger:hover {
     background: $hover;
+}
+QPushButton#Danger:focus {
+    border: 2px solid $danger;
+    padding: 5px 13px;
 }
 QLineEdit, QListWidget {
     background: $surface;
@@ -179,7 +205,8 @@ QTabBar::tab {
 }
 QTabBar::tab:selected {
     border-bottom: 2px solid $accent;
-    color: $accent;
+    color: $text;
+    font-weight: 600;
 }
 QMenuBar {
     background: $surface_alt;
@@ -196,8 +223,8 @@ QMenuBar::item:selected {
     background: $hover;
 }
 QMenuBar::item:pressed {
-    background: $accent_soft;
-    color: $accent;
+    background: $selection;
+    color: $text;
 }
 QMenu {
     background: $surface;
@@ -209,7 +236,7 @@ QMenu::item {
     padding: 6px 22px 6px 12px;
 }
 QMenu::item:selected {
-    background: $accent_soft;
+    background: $selection;
     color: $text;
 }
 QMenu::item:disabled {
@@ -221,7 +248,7 @@ QComboBox QAbstractItemView {
     color: $text;
     outline: 0;
     padding: 4px 0;
-    selection-background-color: $accent_soft;
+    selection-background-color: $selection;
     selection-color: $text;
 }
 QTableView {
@@ -231,7 +258,7 @@ QTableView {
     color: $text;
     alternate-background-color: $surface_alt;
     gridline-color: $border;
-    selection-background-color: $accent_soft;
+    selection-background-color: $selection;
     selection-color: $text;
     outline: none;
 }
@@ -266,8 +293,24 @@ QScrollBar::handle:vertical {
     border-radius: 5px;
     min-height: 30px;
 }
+QScrollBar:horizontal {
+    background: transparent;
+    height: 10px;
+    margin: 2px;
+}
+QScrollBar::handle:horizontal {
+    background: $border;
+    border-radius: 5px;
+    min-width: 30px;
+}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0;
+}
+QScrollBar::add-page, QScrollBar::sub-page {
+    background: transparent;
 }
 """
 )

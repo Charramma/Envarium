@@ -71,7 +71,8 @@ class NewEnvironmentDialog(QDialog):
         buttons.rejected.connect(self.reject)
 
         layout = QVBoxLayout(self)
-        layout.setSpacing(12)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(14)
         layout.addWidget(self._tabs)
         layout.addWidget(buttons)
 
@@ -291,13 +292,17 @@ class DeleteEnvironmentDialog(QDialog):
             grid.addWidget(value_label, row, 1)
 
         buttons = QDialogButtonBox()
-        buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
+        cancel = buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
+        cancel.setDefault(True)
         delete = buttons.addButton("删除", QDialogButtonBox.ButtonRole.AcceptRole)
         delete.setObjectName("Danger")
+        # 破坏性操作不响应回车，避免误触
+        delete.setAutoDefault(False)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(14)
         layout.addWidget(warning)
         layout.addLayout(grid)
@@ -364,6 +369,7 @@ class CompareDialog(QDialog):
         buttons.rejected.connect(self.reject)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(10)
         layout.addLayout(picker)
         layout.addWidget(self._only_diff)

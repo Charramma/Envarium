@@ -16,9 +16,9 @@ from envarium.ui.theme.tokens import Palette
 KIND_ROLE = Qt.ItemDataRole.UserRole + 1
 SORT_ROLE = Qt.ItemDataRole.UserRole + 2
 KIND_COLOR_ATTRS: dict[EnvKind, str] = {
-    EnvKind.PYTHON: "accent",
-    EnvKind.CONDA: "success",
-    EnvKind.VENV: "warning",
+    EnvKind.PYTHON: "kind_python",
+    EnvKind.CONDA: "kind_conda",
+    EnvKind.VENV: "kind_venv",
 }
 
 HEADERS = ("名称", "类型", "Python 版本", "大小", "修改时间", "状态", "路径")
@@ -139,7 +139,7 @@ class KindBadgeDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         if option.state & QStyle.StateFlag.State_Selected:
-            painter.fillRect(option.rect, QColor(self._palette.accent_soft))
+            painter.fillRect(option.rect, QColor(self._palette.selection))
         elif option.features & QStyleOptionViewItem.ViewItemFeature.Alternate:
             painter.fillRect(option.rect, QColor(self._palette.surface_alt))
 

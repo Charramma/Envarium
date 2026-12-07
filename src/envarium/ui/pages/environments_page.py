@@ -145,28 +145,29 @@ class EnvironmentsPage(QWidget):
             combo.setMinimumWidth(100)
 
         self._refresh_button = QPushButton("刷新")
-        self._refresh_button.setObjectName("Primary")
 
         self._new_button = QPushButton("新建环境")
+        self._new_button.setObjectName("Primary")
         self._add_button = QPushButton("添加已有环境")
 
         self._status = QLabel()
         self._status.setObjectName("StatusLabel")
+
+        header = QHBoxLayout()
+        header.setSpacing(10)
+        header.addWidget(title)
+        header.addStretch(1)
+        header.addWidget(self._status)
+        header.addWidget(self._refresh_button)
 
         toolbar = QHBoxLayout()
         toolbar.setSpacing(10)
         toolbar.addWidget(self._search)
         toolbar.addWidget(self._kind_filter)
         toolbar.addWidget(self._version_filter)
-        toolbar.addWidget(self._refresh_button)
         toolbar.addStretch(1)
-
-        action_row = QHBoxLayout()
-        action_row.setSpacing(10)
-        action_row.addWidget(self._new_button)
-        action_row.addWidget(self._add_button)
-        action_row.addStretch(1)
-        action_row.addWidget(self._status)
+        toolbar.addWidget(self._new_button)
+        toolbar.addWidget(self._add_button)
 
         self._table = self._build_table(palette)
         self._empty = self._build_empty_state()
@@ -179,9 +180,8 @@ class EnvironmentsPage(QWidget):
 
         left = QVBoxLayout()
         left.setSpacing(12)
-        left.addWidget(title)
+        left.addLayout(header)
         left.addLayout(toolbar)
-        left.addLayout(action_row)
         left.addWidget(self._stack, 1)
 
         root = QHBoxLayout(self)
@@ -285,8 +285,14 @@ class EnvironmentsPage(QWidget):
         empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty_hint.setMaximumWidth(440)
 
+        create_button = QPushButton("新建环境")
+        create_button.setObjectName("Primary")
+        create_button.clicked.connect(self._create_environment)
+
         layout.addWidget(empty_title)
         layout.addWidget(empty_hint)
+        layout.addSpacing(4)
+        layout.addWidget(create_button, 0, Qt.AlignmentFlag.AlignCenter)
         return widget
 
     def _build_actions(self) -> None:
@@ -324,7 +330,11 @@ class EnvironmentsPage(QWidget):
 
     def _set_status(self, text: str, *, error: bool = False) -> None:
         self._status.setText(text)
-        self._status.setStyleSheet(f"color: {self._palette.danger};" if error else "")
+        if bool(self._status.property("error")) is error:
+            return
+        self._status.setProperty("error", error)
+        self._status.style().unpolish(self._status)
+        self._status.style().polish(self._status)
 
     def _on_refreshed(self, environments: list[Environment]) -> None:
         self._refreshing = False

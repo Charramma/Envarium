@@ -9,6 +9,9 @@ from envarium.infrastructure.config_store import Theme
 
 @dataclass(frozen=True, slots=True)
 class Palette:
+    """颜色语义分工：accent 只表示可交互，success / warning / danger 只表示状态，
+    kind_* 是环境类型的分类色，三者互不混用。"""
+
     window: str
     surface: str
     surface_alt: str
@@ -19,9 +22,14 @@ class Palette:
     accent: str
     accent_hover: str
     accent_soft: str
+    on_accent: str
+    selection: str
     success: str
     warning: str
     danger: str
+    kind_python: str
+    kind_conda: str
+    kind_venv: str
 
 
 LIGHT = Palette(
@@ -31,13 +39,18 @@ LIGHT = Palette(
     hover="#ededed",
     border="#e0e0e0",
     text="#1b1b1b",
-    text_secondary="#6b6b6b",
-    accent="#0a7cf6",
-    accent_hover="#0868cf",
+    text_secondary="#5f6570",
+    accent="#0a6fd8",
+    accent_hover="#0859b0",
     accent_soft="#e7f1fd",
+    on_accent="#ffffff",
+    selection="#dbe8fb",
     success="#0f7b0f",
     warning="#9d5d00",
     danger="#c42b1c",
+    kind_python="#4356c4",
+    kind_conda="#0a6f6b",
+    kind_venv="#8a4fb5",
 )
 
 DARK = Palette(
@@ -51,9 +64,14 @@ DARK = Palette(
     accent="#4cc2ff",
     accent_hover="#7ad1ff",
     accent_soft="#1d3b4d",
+    on_accent="#0b1c26",
+    selection="#24455f",
     success="#6ccb5f",
     warning="#fce100",
     danger="#ff99a4",
+    kind_python="#8e9cf5",
+    kind_conda="#3ecfbf",
+    kind_venv="#c79bf0",
 )
 
 
