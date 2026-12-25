@@ -20,7 +20,7 @@ from envarium.platforms.windows.installations import (
     discover_launcher_pythons,
     discover_registered_pythons,
 )
-from envarium.platforms.windows.venv_config import read_venv_version
+from envarium.platforms.windows.venv_config import read_pyvenv_cfg, read_venv_version
 
 logger = logging.getLogger(__name__)
 
@@ -93,3 +93,26 @@ class WindowsProvider:
 
     def directory_metrics(self, path: Path) -> EnvironmentMetrics:
         return directory_metrics(path)
+
+    def is_orphaned(self, environment: Environment) -> bool:
+        if environment.kind is not EnvKind.VENV or not environment.path.is_dir():
+            return False
+        cfg_path = environment.path / "pyvenv.cfg"
+        if not cfg_path.is_file():
+            return True
+        values = read_pyvenv_cfg(cfg_path)
+        candidates: list[Path] = []
+        executable = values.get("executable", "").strip()
+        if executable:
+            candidates.append(Path(executable))
+        home = values.get("home", "").strip()
+        if home:
+            home_path = Path(home)
+            candidates.append(
+                home_path
+                if home_path.suffix.lower() == ".exe"
+                else home_path / "python.exe"
+            )
+        if not candidates:
+            return False
+        return not any(candidate.is_file() for candidate in candidates)

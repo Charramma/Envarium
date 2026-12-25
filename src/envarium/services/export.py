@@ -47,6 +47,10 @@ def render_export(
     snapshot = {
         "environment": environment.model_dump(mode="json"),
         "metrics": metrics.model_dump(mode="json") if metrics is not None else None,
-        "packages": [package.model_dump(mode="json") for package in packages],
+        # 大小属于展示元数据，不写入环境快照
+        "packages": [
+            package.model_dump(mode="json", include={"name", "version", "source"})
+            for package in packages
+        ],
     }
     return json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n"

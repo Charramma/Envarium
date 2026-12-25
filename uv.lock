@@ -40,10 +40,11 @@ wheels = [
 
 [[package]]
 name = "envarium"
-version = "0.1.4"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "configupdater" },
+    { name = "packaging" },
     { name = "platformdirs" },
     { name = "pydantic" },
     { name = "pyside6-essentials" },
@@ -59,6 +60,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "configupdater", specifier = ">=4.2" },
+    { name = "packaging", specifier = ">=26.3" },
     { name = "platformdirs", specifier = ">=4.3" },
     { name = "pydantic", specifier = ">=2.9" },
     { name = "pyside6-essentials", specifier = ">=6.8" },

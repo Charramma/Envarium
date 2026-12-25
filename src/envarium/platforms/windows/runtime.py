@@ -25,6 +25,7 @@ _ARCHITECTURES = {"AMD64": "x64", "ARM64": "arm64", "x86": "x86"}
 _PIP_VERSION = re.compile(r"^pip\s+(\S+)\s+from\s+(.+?)\s+\(python", re.IGNORECASE)
 _CONDA_VERSION = re.compile(r"conda\s+(\S+)")
 _UPGRADE_TIMEOUT = 1200.0
+_CLEAN_TIMEOUT = 1200.0
 
 
 def describe_system(name: str, release: str, version: str, machine: str) -> SystemInfo:
@@ -121,5 +122,28 @@ class WindowsRuntimeProbe:
         if returncode != 0:
             raise AppError(
                 f"conda 升级失败（返回码 {returncode}），请关闭占用 conda 的终端后重试，"
+                "详见运行日志。"
+            )
+
+    def clean_pip_cache(self, interpreter: Path, log: LineSink, cancel: CancelToken) -> None:
+        returncode = self._runner.stream(
+            [interpreter, "-m", "pip", "cache", "purge"],
+            on_line=log,
+            timeout=_CLEAN_TIMEOUT,
+            cancel=cancel,
+        )
+        if returncode != 0:
+            raise AppError(f"pip 缓存清理失败（返回码 {returncode}），详见运行日志。")
+
+    def clean_conda(self, executable: Path, log: LineSink, cancel: CancelToken) -> None:
+        returncode = self._runner.stream(
+            [executable, "clean", "--all", "-y"],
+            on_line=log,
+            timeout=_CLEAN_TIMEOUT,
+            cancel=cancel,
+        )
+        if returncode != 0:
+            raise AppError(
+                f"conda 缓存清理失败（返回码 {returncode}），请关闭占用 conda 的终端后重试，"
                 "详见运行日志。"
             )

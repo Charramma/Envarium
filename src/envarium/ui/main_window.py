@@ -53,7 +53,7 @@ class MainWindow(QMainWindow):
         self._palette = palette_for(config.theme)
         self._sidebar = Sidebar(("概览", "环境", "包管理"), __version__)
         self._stack = QStackedWidget()
-        self._overview_page = OverviewPage(overview_service, self._runner)
+        self._overview_page = OverviewPage(overview_service, environment_service, self._runner)
         self._environments_page = EnvironmentsPage(
             environment_service,
             package_service,
@@ -108,8 +108,12 @@ class MainWindow(QMainWindow):
         self._environments_page.environments_changed.connect(
             self._overview_page.set_environments
         )
+        self._environments_page.metrics_changed.connect(self._overview_page.set_metrics)
         self._environments_page.manage_packages_requested.connect(self._open_packages)
         self._overview_page.refresh_requested.connect(self._environments_page.refresh)
+        self._overview_page.environments_cleaned.connect(
+            self._environments_page.show_environments
+        )
         self._settings_page.theme_changed.connect(self._on_theme_changed)
 
     def _open_packages(self, environment: Environment) -> None:

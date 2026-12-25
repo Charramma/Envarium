@@ -11,6 +11,7 @@ from envarium.core.cancellation import CancelledError, CancelToken
 from envarium.core.errors import AppError, ErrorKind
 from envarium.core.models import (
     CondaChannel,
+    DependencyCheck,
     Environment,
     EnvKind,
     Package,
@@ -412,6 +413,442 @@ def test_clone_uses_conda_clone(tmp_path: Path, fake_runner) -> None:
     assert runner.calls[-1] == command
 
 
+def test_upgrade_conda_package_to_latest(tmp_path: Path, fake_runner) -> None:
+    runner = fake_runner({})
+    operations, conda = make_operations(tmp_path, runner)
+    environment = make_environment(tmp_path, EnvKind.CONDA)
+
+    operations.upgrade(
+        environment, Package(name="numpy", version="1.26.0"), None, lambda _l: None, CancelToken()
+    )
+
+    assert runner.calls == [
+        (str(conda), "update", "-y", "-p", str(environment.path), "numpy")
+    ]
+
+
+def test_upgrade_conda_package_to_selected_version(tmp_path: Path, fake_runner) -> None:
+    runner = fake_runner({})
+    operations, conda = make_operations(tmp_path, runner)
+    environment = make_environment(tmp_path, EnvKind.CONDA)
+
+    operations.upgrade(
+        environment,
+        Package(name="numpy", version="1.26.0"),
+        "2.0.0",
+        lambda _l: None,
+        CancelToken(),
+    )
+
+    assert runner.calls == [
+        (str(conda), "install", "-y", "-p", str(environment.path), "numpy=2.0.0")
+    ]
+
+
+def test_upgrade_pypi_package_uses_pip(tmp_path: Path, fake_runner) -> None:
+    runner = fake_runner({})
+    environment = make_environment(tmp_path, EnvKind.VENV)
+
+    WindowsOperations(runner).upgrade(
+        environment,
+        Package(name="requests", version="2.31.0", source=PackageSource.PYPI),
+        None,
+        lambda _l: None,
+        CancelToken(),
+    )
+
+    assert runner.calls == [
+        (str(environment.interpreter), "-m", "pip", "install", "--upgrade", "requests")
+    ]
+
+
+def test_upgrade_pypi_package_to_selected_version_in_conda_env(
+    tmp_path: Path, fake_runner
+) -> None:
+    runner = fake_runner({})
+    operations, _conda = make_operations(tmp_path, runner)
+    environment = make_environment(tmp_path, EnvKind.CONDA)
+
+    operations.upgrade(
+        environment,
+        Package(name="requests", version="2.31.0", source=PackageSource.PYPI),
+        "2.32.3",
+        lambda _l: None,
+        CancelToken(),
+    )
+
+    assert runner.calls == [
+        (
+            str(environment.interpreter),
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "requests==2.32.3",
+        )
+    ]
+
+
+def test_upgrade_failure_raises_app_error(tmp_path: Path, fake_runner) -> None:
+    environment = make_environment(tmp_path, EnvKind.VENV)
+    command = (str(environment.interpreter), "-m", "pip", "install", "--upgrade", "broken")
+    runner = fake_runner({}, stream_returncodes={command: 2})
+
+    with pytest.raises(AppError) as error:
+        WindowsOperations(runner).upgrade(
+            environment,
+            Package(name="broken", version="1.0", source=PackageSource.PYPI),
+            None,
+            lambda _l: None,
+            CancelToken(),
+        )
+
+    assert error.value.kind is ErrorKind.COMMAND
+
+
+def test_upgrade_all_updates_conda_then_outdated_pypi(tmp_path: Path, fake_runner) -> None:
+    runner = fake_runner({})
+    operations, conda = make_operations(tmp_path, runner)
+    environment = make_environment(tmp_path, EnvKind.CONDA)
+    packages = [
+        Package(name="numpy", version="1.26.0", source=PackageSource.CONDA),
+        Package(name="requests", version="2.31.0", source=PackageSource.PYPI),
+    ]
+    outdated = (str(environment.interpreter), "-m", "pip", "list", "--outdated", "--format=json")
+    runner.responses[outdated] = json.dumps(
+        [
+            {
+                "name": "requests",
+                "version": "2.31.0",
+                "latest_version": "2.32.3",
+            }
+        ]
+    )
+    lines: list[str] = []
+
+    operations.upgrade_all(environment, packages, lines.append, CancelToken())
+
+    assert runner.calls == [
+        (str(conda), "update", "-y", "-p", str(environment.path), "--all"),
+        outdated,
+        (str(environment.interpreter), "-m", "pip", "install", "--upgrade", "requests"),
+    ]
+
+
+def test_upgrade_all_only_updates_pypi_packages_in_conda_env(
+    tmp_path: Path, fake_runner
+) -> None:
+    runner = fake_runner({})
+    operations, conda = make_operations(tmp_path, runner)
+    environment = make_environment(tmp_path, EnvKind.CONDA)
+    packages = [
+        Package(name="numpy", version="1.26.0", source=PackageSource.CONDA),
+        Package(name="requests", version="2.31.0", source=PackageSource.PYPI),
+    ]
+    outdated = (str(environment.interpreter), "-m", "pip", "list", "--outdated", "--format=json")
+    runner.responses[outdated] = json.dumps([{"name": "numpy"}, {"name": "requests"}])
+
+    operations.upgrade_all(environment, packages, lambda _l: None, CancelToken())
+
+    assert runner.calls == [
+        (str(conda), "update", "-y", "-p", str(environment.path), "--all"),
+        outdated,
+        (str(environment.interpreter), "-m", "pip", "install", "--upgrade", "requests"),
+    ]
+
+
+def test_upgrade_all_skips_pip_when_no_pypi_packages_in_conda_env(
+    tmp_path: Path, fake_runner
+) -> None:
+    runner = fake_runner({})
+    operations, conda = make_operations(tmp_path, runner)
+    environment = make_environment(tmp_path, EnvKind.CONDA)
+
+    operations.upgrade_all(
+        environment,
+        [Package(name="numpy", version="1.26.0", source=PackageSource.CONDA)],
+        lambda _l: None,
+        CancelToken(),
+    )
+
+    assert runner.calls == [
+        (str(conda), "update", "-y", "-p", str(environment.path), "--all")
+    ]
+
+
+def test_upgrade_all_venv_updates_outdated_packages(tmp_path: Path, fake_runner) -> None:
+    runner = fake_runner({})
+    environment = make_environment(tmp_path, EnvKind.VENV)
+    outdated = (str(environment.interpreter), "-m", "pip", "list", "--outdated", "--format=json")
+    runner.responses[outdated] = json.dumps(
+        [{"name": "requests"}, {"name": "urllib3"}]
+    )
+
+    WindowsOperations(runner).upgrade_all(
+        environment,
+        [Package(name="requests", version="2.31.0", source=PackageSource.PYPI)],
+        lambda _l: None,
+        CancelToken(),
+    )
+
+    assert runner.calls == [
+        outdated,
+        (
+            str(environment.interpreter),
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "requests",
+            "urllib3",
+        ),
+    ]
+
+
+def test_upgrade_all_venv_reports_when_everything_is_current(tmp_path: Path, fake_runner) -> None:
+    runner = fake_runner({})
+    environment = make_environment(tmp_path, EnvKind.VENV)
+    outdated = (str(environment.interpreter), "-m", "pip", "list", "--outdated", "--format=json")
+    runner.responses[outdated] = "[]"
+    lines: list[str] = []
+
+    WindowsOperations(runner).upgrade_all(
+        environment,
+        [Package(name="requests", version="2.32.3", source=PackageSource.PYPI)],
+        lines.append,
+        CancelToken(),
+    )
+
+    assert runner.calls == [outdated]
+    assert lines
+
+
+def test_list_package_versions_conda_sorted_semantically(tmp_path: Path, fake_runner) -> None:
+    runner = fake_runner({})
+    operations, conda = make_operations(tmp_path, runner)
+    environment = make_environment(tmp_path, EnvKind.CONDA)
+    command = (str(conda), "search", "numpy", "--json")
+    runner.responses[command] = json.dumps(
+        {
+            "defaults": [{"version": "2.0.0"}, {"version": "1.26.4"}, {"version": "2.0.0"}],
+            "conda-forge": [{"version": "2.1.0"}, {"version": "1.26.10"}, {"version": "2.0.0rc1"}],
+        }
+    )
+
+    versions = operations.list_package_versions(
+        environment, Package(name="numpy", version="1.26.4")
+    )
+
+    assert versions == ["2.1.0", "2.0.0", "2.0.0rc1", "1.26.10", "1.26.4"]
+    assert runner.calls == [command]
+
+
+def test_list_package_versions_pypi_json(tmp_path: Path, fake_runner) -> None:
+    environment = make_environment(tmp_path, EnvKind.VENV)
+    runner = fake_runner({})
+    command = (
+        str(environment.interpreter),
+        "-m",
+        "pip",
+        "index",
+        "versions",
+        "requests",
+        "--json",
+    )
+    runner.responses[command] = json.dumps(
+        {"name": "requests", "versions": ["2.31.0", "2.32.3", "2.30.0"]}
+    )
+
+    versions = WindowsOperations(runner).list_package_versions(
+        environment, Package(name="requests", version="2.31.0", source=PackageSource.PYPI)
+    )
+
+    assert versions == ["2.32.3", "2.31.0", "2.30.0"]
+
+
+def test_list_package_versions_pypi_falls_back_to_text_output(
+    tmp_path: Path, fake_runner
+) -> None:
+    environment = make_environment(tmp_path, EnvKind.VENV)
+    json_command = (
+        str(environment.interpreter),
+        "-m",
+        "pip",
+        "index",
+        "versions",
+        "requests",
+        "--json",
+    )
+    text_command = (str(environment.interpreter), "-m", "pip", "index", "versions", "requests")
+    runner = fake_runner(
+        {
+            json_command: "",
+            text_command: (
+                "requests (2.31.0)\n"
+                "Available versions: 2.32.3, 2.31.0, 2.30.0\n"
+                "  INSTALLED: 2.31.0\n"
+                "  LATEST: 2.32.3\n"
+            ),
+        },
+        returncodes={json_command: 1},
+        stderrs={json_command: "ERROR: no such option: --json\n"},
+    )
+
+    versions = WindowsOperations(runner).list_package_versions(
+        environment, Package(name="requests", version="2.31.0", source=PackageSource.PYPI)
+    )
+
+    assert versions == ["2.32.3", "2.31.0", "2.30.0"]
+    assert runner.calls == [json_command, text_command]
+
+
+def test_list_package_versions_keeps_unparseable_versions_at_end(
+    tmp_path: Path, fake_runner
+) -> None:
+    runner = fake_runner({})
+    operations, conda = make_operations(tmp_path, runner)
+    environment = make_environment(tmp_path, EnvKind.CONDA)
+    command = (str(conda), "search", "pkg", "--json")
+    runner.responses[command] = json.dumps(
+        {"defaults": [{"version": "weird-build"}, {"version": "1.0.0"}]}
+    )
+
+    versions = operations.list_package_versions(
+        environment, Package(name="pkg", version="1.0.0")
+    )
+
+    assert versions == ["1.0.0", "weird-build"]
+
+
+def test_list_package_versions_raises_when_query_fails(tmp_path: Path, fake_runner) -> None:
+    environment = make_environment(tmp_path, EnvKind.VENV)
+    command = (
+        str(environment.interpreter),
+        "-m",
+        "pip",
+        "index",
+        "versions",
+        "missing",
+        "--json",
+    )
+    runner = fake_runner(
+        {command: ""},
+        returncodes={command: 1},
+        stderrs={command: "ERROR: No matching distribution"},
+    )
+
+    with pytest.raises(AppError):
+        WindowsOperations(runner).list_package_versions(
+            environment, Package(name="missing", version="1.0", source=PackageSource.PYPI)
+        )
+
+
+def test_check_dependencies_ok(tmp_path: Path, fake_runner) -> None:
+    environment = make_environment(tmp_path, EnvKind.VENV)
+    command = (str(environment.interpreter), "-m", "pip", "check")
+    runner = fake_runner({command: "No broken requirements found.\n"})
+
+    result = WindowsOperations(runner).check_dependencies(environment)
+
+    assert result == DependencyCheck()
+    assert result.ok
+
+
+def test_check_dependencies_reports_conflicts(tmp_path: Path, fake_runner) -> None:
+    environment = make_environment(tmp_path, EnvKind.VENV)
+    command = (str(environment.interpreter), "-m", "pip", "check")
+    conflict = "requests 2.31.0 has requirement urllib3<1.27, but you have urllib3 2.0.0."
+    runner = fake_runner({command: conflict + "\n"}, returncodes={command: 1})
+
+    result = WindowsOperations(runner).check_dependencies(environment)
+
+    assert result.issues == [conflict]
+    assert result.error == ""
+    assert not result.ok
+
+
+def test_check_dependencies_reports_missing_pip(tmp_path: Path, fake_runner) -> None:
+    environment = make_environment(tmp_path, EnvKind.VENV)
+    command = (str(environment.interpreter), "-m", "pip", "check")
+    runner = fake_runner(
+        {command: ""},
+        returncodes={command: 1},
+        stderrs={command: f"{environment.interpreter}: No module named pip\n"},
+    )
+
+    result = WindowsOperations(runner).check_dependencies(environment)
+
+    assert result.issues == []
+    assert result.error
+
+
+def test_check_dependencies_failure_without_output_raises(tmp_path: Path, fake_runner) -> None:
+    environment = make_environment(tmp_path, EnvKind.VENV)
+    command = (str(environment.interpreter), "-m", "pip", "check")
+    runner = fake_runner({command: ""}, returncodes={command: 1})
+
+    with pytest.raises(AppError):
+        WindowsOperations(runner).check_dependencies(environment)
+
+
+def _write_record(site_packages: Path, dist_name: str, entries: list[str]) -> None:
+    dist_info = site_packages / f"{dist_name}.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "RECORD").write_text("\n".join(entries) + "\n", encoding="utf-8")
+
+
+def test_list_packages_reads_sizes_from_record_and_conda_archive(
+    tmp_path: Path, fake_runner
+) -> None:
+    runner = fake_runner({})
+    operations, conda = make_operations(tmp_path, runner)
+    environment = make_environment(tmp_path, EnvKind.CONDA)
+    site = environment.path / "Lib" / "site-packages"
+    _write_record(
+        site,
+        "numpy-2.0.0",
+        [
+            "numpy/__init__.py,sha256=a,100",
+            "numpy/__pycache__/__init__.cpython-312.pyc,,",
+        ],
+    )
+    _write_record(site, "requests-2.32.0", ["requests/__init__.py,sha256=c,70"])
+    meta = environment.path / "conda-meta"
+    meta.mkdir()
+    (meta / "numpy-2.0.0-py312_0.json").write_text(
+        json.dumps({"name": "numpy", "version": "2.0.0", "size": 999}), encoding="utf-8"
+    )
+    (meta / "scipy-1.11.0-py312_0.json").write_text(
+        json.dumps({"name": "scipy", "version": "1.11.0", "size": 12345}), encoding="utf-8"
+    )
+    runner.responses[(str(conda), "list", "-p", str(environment.path), "--json")] = json.dumps(
+        [
+            {"name": "numpy", "version": "2.0.0", "channel": "conda-forge"},
+            {"name": "scipy", "version": "1.11.0", "channel": "defaults"},
+            {"name": "requests", "version": "2.32.0", "channel": "pypi"},
+        ]
+    )
+
+    packages = {package.name: package for package in operations.list_packages(environment)}
+
+    assert (packages["numpy"].size_bytes, packages["numpy"].size_from_archive) == (100, False)
+    assert (packages["scipy"].size_bytes, packages["scipy"].size_from_archive) == (12345, True)
+    assert (packages["requests"].size_bytes, packages["requests"].size_from_archive) == (70, False)
+
+
+def test_list_packages_missing_size_stays_unknown(tmp_path: Path, fake_runner) -> None:
+    environment = make_environment(tmp_path, EnvKind.VENV)
+    runner = fake_runner({})
+    runner.responses[
+        (str(environment.interpreter), "-m", "pip", "list", "--format=json")
+    ] = json.dumps([{"name": "requests", "version": "2.32.0"}])
+
+    packages = WindowsOperations(runner).list_packages(environment)
+
+    assert packages[0].size_bytes is None
+    assert packages[0].size_from_archive is False
+
+
 def test_activation_command_for_venv(tmp_path: Path, fake_runner) -> None:
     environment = make_environment(tmp_path, EnvKind.VENV)
     operations = WindowsOperations(fake_runner({}))
@@ -478,6 +915,46 @@ def test_metrics_signature_changes_with_state_directory(tmp_path: Path) -> None:
     (environment / "Lib" / "site-packages").mkdir(parents=True)
 
     assert metrics_signature(environment) != before
+
+
+def test_windows_provider_detects_orphan_venv_with_missing_base(
+    tmp_path: Path, fake_runner
+) -> None:
+    environment = make_environment(tmp_path, EnvKind.VENV, "orphan")
+    (environment.path / "pyvenv.cfg").write_text(
+        "home = C:\\missing-python\nversion = 3.12.0\n", encoding="utf-8"
+    )
+
+    assert WindowsProvider(fake_runner({})).is_orphaned(environment) is True
+
+
+def test_windows_provider_accepts_venv_with_existing_base(tmp_path: Path, fake_runner) -> None:
+    base = tmp_path / "Python313"
+    base.mkdir()
+    (base / "python.exe").write_bytes(b"")
+    environment = make_environment(tmp_path, EnvKind.VENV, "dev")
+    (environment.path / "pyvenv.cfg").write_text(
+        f"home = {base}\nversion = 3.12.0\n", encoding="utf-8"
+    )
+
+    assert WindowsProvider(fake_runner({})).is_orphaned(environment) is False
+
+
+def test_windows_provider_only_flags_venv_as_orphaned(tmp_path: Path, fake_runner) -> None:
+    environment = make_environment(tmp_path, EnvKind.CONDA, "data")
+
+    assert WindowsProvider(fake_runner({})).is_orphaned(environment) is False
+
+
+def test_windows_provider_missing_venv_directory_is_not_orphaned(
+    tmp_path: Path, fake_runner
+) -> None:
+    environment = make_environment(tmp_path, EnvKind.VENV, "gone")
+    environment = environment.model_copy(
+        update={"path": tmp_path / "missing", "interpreter": tmp_path / "missing" / "python.exe"}
+    )
+
+    assert WindowsProvider(fake_runner({})).is_orphaned(environment) is False
 
 
 def test_windows_provider_delegates_metrics_port(tmp_path: Path, fake_runner) -> None:

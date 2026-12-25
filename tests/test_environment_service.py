@@ -78,10 +78,12 @@ class StubProvider:
         installations: list[Environment] | None = None,
         conda: list[Environment] | None = None,
         inspected: dict[str, Environment] | None = None,
+        orphaned: set[str] | None = None,
     ) -> None:
         self._installations = installations or []
         self._conda = conda or []
         self._inspected = inspected or {}
+        self._orphaned = orphaned or set()
 
     def discover_installations(self) -> list[Environment]:
         return self._installations
@@ -97,6 +99,9 @@ class StubProvider:
 
     def directory_metrics(self, path: Path) -> EnvironmentMetrics:
         return filesystem.directory_metrics(path)
+
+    def is_orphaned(self, environment: Environment) -> bool:
+        return environment.key in self._orphaned
 
 
 class NoDiscoveryProvider(StubProvider):
@@ -204,6 +209,38 @@ def test_cached_returns_last_snapshot(tmp_path: Path) -> None:
     service = EnvironmentService(StubProvider(), StubOperations(), store)
 
     assert [environment.name for environment in service.cached()] == ["cached-env"]
+
+
+def test_refresh_marks_orphaned_venv_unavailable(tmp_path: Path) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    orphan = create_real_environment(tmp_path, EnvKind.VENV, "orphan")
+    provider = StubProvider(installations=[orphan], orphaned={orphan.key})
+    service = EnvironmentService(provider, StubOperations(), store)
+
+    refreshed = service.refresh()
+
+    assert refreshed[0].orphaned is True
+    assert refreshed[0].available is False
+
+
+def test_forget_many_removes_records_without_deleting_directories(tmp_path: Path) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    first = create_real_environment(tmp_path, EnvKind.VENV, "first")
+    second = create_real_environment(tmp_path, EnvKind.VENV, "second")
+    provider = StubProvider(
+        inspected={str(first.path): first, str(second.path): second}
+    )
+    service = EnvironmentService(provider, StubOperations(), store)
+    service.add_manual(first.path)
+    service.add_manual(second.path)
+
+    remaining = service.forget_many([first])
+
+    assert [environment.name for environment in remaining] == ["second"]
+    assert first.path.is_dir()
+    config = store.load()
+    assert config.manual_paths == [second.path]
+    assert first.key not in config.cache.environments
 
 
 def test_manual_environment_marks_missing_path_as_unavailable(tmp_path: Path) -> None:

@@ -138,6 +138,8 @@ class DetailPanel(QFrame):
     def _status_text(self) -> str:
         environment = self._environment
         assert environment is not None
+        if environment.orphaned:
+            return "孤儿（基础解释器不存在）"
         if not environment.available:
             return "已失效（路径不存在）"
         return "当前 PATH 生效" if environment.on_path else "正常"

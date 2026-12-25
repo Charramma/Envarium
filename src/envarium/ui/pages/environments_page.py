@@ -41,6 +41,7 @@ from envarium.ui.widgets.env_table import (
 
 class EnvironmentsPage(QWidget):
     environments_changed = Signal(object)
+    metrics_changed = Signal(object)
     manage_packages_requested = Signal(object)
 
     def __init__(
@@ -337,6 +338,7 @@ class EnvironmentsPage(QWidget):
 
     def _on_metrics_ready(self, metrics: dict[str, EnvironmentMetrics]) -> None:
         self._model.set_metrics(metrics)
+        self.metrics_changed.emit(metrics)
         if self._current is None:
             return
         measured = metrics.get(self._current.key)

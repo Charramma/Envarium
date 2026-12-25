@@ -93,6 +93,8 @@ class EnvironmentTableModel(QAbstractTableModel):
             if column == COLUMN_MODIFIED:
                 return format_time(metrics.modified_at) if metrics else "—"
             if column == COLUMN_STATUS:
+                if environment.orphaned:
+                    return "孤儿"
                 if not environment.available:
                     return "已失效"
                 return "当前" if environment.on_path else ""
@@ -114,6 +116,8 @@ class EnvironmentTableModel(QAbstractTableModel):
         if role == KIND_ROLE and column == COLUMN_KIND:
             return environment.kind
         if role == Qt.ItemDataRole.ToolTipRole:
+            if column == COLUMN_STATUS and environment.orphaned:
+                return "基础解释器已丢失，可右键移除记录"
             if column == COLUMN_STATUS and not environment.available:
                 return "环境路径已不存在，可右键移除记录"
             return str(environment.path)

@@ -1,6 +1,6 @@
 [project]
 name = "envarium"
-version = "0.1.4"
+version = "0.2.0"
 description = "Windows 桌面端 Python 环境发现与管理工具"
 readme = "README.md"
 license = "MIT"
@@ -9,6 +9,7 @@ requires-python = ">=3.11"
 dependencies = [
     "PySide6-Essentials>=6.8",
     "configupdater>=4.2",
+    "packaging>=26.3",
     "platformdirs>=4.3",
     "pydantic>=2.9",
 ]

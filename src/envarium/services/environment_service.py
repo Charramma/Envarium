@@ -143,6 +143,11 @@ class EnvironmentService:
         self._forget(environment)
         return self.cached()
 
+    def forget_many(self, environments: Sequence[Environment]) -> list[Environment]:
+        """批量移除环境库记录，不删除磁盘目录；返回剩余环境。"""
+        self._remove_keys({environment.key for environment in environments})
+        return self.cached()
+
     def remove(self, environment: Environment, cancel: CancelToken) -> None:
         if not environment.removable:
             raise AppError(
@@ -250,19 +255,25 @@ class EnvironmentService:
         self._operations.open_terminal(environment, terminal)
 
     def _annotate(self, environments: Sequence[Environment]) -> list[Environment]:
-        """刷新由文件系统推导的运行时状态：是否可用、是否在当前 PATH 中。"""
+        """刷新由文件系统推导的运行时状态：是否可用、是否孤儿、是否在当前 PATH 中。"""
         active = shutil.which("python")
         active_key = normalize_path(Path(active).resolve()) if active else ""
-        return [
-            environment.model_copy(
-                update={
-                    "available": environment.interpreter.is_file(),
-                    "on_path": bool(active_key)
-                    and normalize_path(environment.interpreter.resolve()) == active_key,
-                }
+        annotated: list[Environment] = []
+        for environment in environments:
+            orphaned = self._provider.is_orphaned(environment)
+            interpreter_ready = environment.interpreter.is_file()
+            annotated.append(
+                environment.model_copy(
+                    update={
+                        "available": interpreter_ready and not orphaned,
+                        "orphaned": orphaned,
+                        "on_path": bool(active_key)
+                        and interpreter_ready
+                        and normalize_path(environment.interpreter.resolve()) == active_key,
+                    }
+                )
             )
-            for environment in environments
-        ]
+        return annotated
 
     def _refresh_manual(
         self, path: Path, cached: dict[str, Environment]
@@ -324,24 +335,29 @@ class EnvironmentService:
         return annotated
 
     def _forget(self, environment: Environment) -> None:
-        self._metrics.pop(environment.key, None)
+        self._remove_keys({environment.key})
+
+    def _remove_keys(self, keys: set[str]) -> None:
+        self._metrics = {
+            key: entry for key, entry in self._metrics.items() if key not in keys
+        }
         self._store.update_environment_library(
             lambda state: state.model_copy(
                 update={
                     "manual_paths": [
                         item
                         for item in state.manual_paths
-                        if normalize_path(item) != environment.key
+                        if normalize_path(item) not in keys
                     ],
                     "environments": {
                         key: entry
                         for key, entry in state.environments.items()
-                        if key != environment.key
+                        if key not in keys
                     },
                     "metrics": {
                         key: entry
                         for key, entry in state.metrics.items()
-                        if key != environment.key
+                        if key not in keys
                     },
                 }
             )

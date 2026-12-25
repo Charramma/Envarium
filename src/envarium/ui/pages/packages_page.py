@@ -1,4 +1,4 @@
-"""包管理页：查看环境已安装包，执行安装与卸载。"""
+"""包管理页：查看包信息、处理依赖冲突，执行安装、卸载与升级。"""
 
 from __future__ import annotations
 
@@ -20,15 +20,25 @@ from PySide6.QtWidgets import (
 )
 
 from envarium.core.cancellation import CancelToken
-from envarium.core.models import Environment, EnvKind, Package, PackageSource
+from envarium.core.models import (
+    DependencyCheck,
+    Environment,
+    EnvKind,
+    Package,
+    PackageSnapshot,
+    PackageSource,
+)
 from envarium.core.ports import LineSink
 from envarium.services.package_service import PackageService
+from envarium.ui.formatting import format_size
 from envarium.ui.labels import KIND_LABELS, PACKAGE_SOURCE_LABELS
 from envarium.ui.tasks import BackgroundRunner, JobHandle
 from envarium.ui.widgets.combo import ComboBox
 
-_HEADERS = ("名称", "版本", "来源")
+_HEADERS = ("名称", "版本", "大小", "来源")
+_SIZE_COLUMN = 2
 _INVALID_INDEX = QModelIndex()
+PackageKey = tuple[str, str, str]
 
 
 class PackageTableModel(QAbstractTableModel):
@@ -64,8 +74,20 @@ class PackageTableModel(QAbstractTableModel):
                 return package.name
             if index.column() == 1:
                 return package.version
+            if index.column() == _SIZE_COLUMN:
+                if package.size_bytes is None:
+                    return "—"
+                return format_size(package.size_bytes)
             return PACKAGE_SOURCE_LABELS[package.source]
+        if role == Qt.ItemDataRole.TextAlignmentRole and index.column() == _SIZE_COLUMN:
+            return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         if role == Qt.ItemDataRole.ToolTipRole:
+            if index.column() == _SIZE_COLUMN:
+                if package.size_bytes is None:
+                    return "未找到该包的大小记录"
+                if package.size_from_archive:
+                    return "conda 归档包大小，解压后实际占用可能更大"
+                return "已安装文件大小（来自 RECORD）"
             return f"{package.name} {package.version}（{PACKAGE_SOURCE_LABELS[package.source]}）"
         return None
 
@@ -86,6 +108,16 @@ class _PackageFilter(QSortFilterProxyModel):
         package: Package = self.sourceModel().package_at(source_row)
         return self._needle in package.name.lower()
 
+    def lessThan(self, left: QModelIndex, right: QModelIndex) -> bool:
+        if left.column() == _SIZE_COLUMN:
+            model: PackageTableModel = self.sourceModel()
+            left_size = model.package_at(left.row()).size_bytes
+            right_size = model.package_at(right.row()).size_bytes
+            return (left_size if left_size is not None else -1) < (
+                right_size if right_size is not None else -1
+            )
+        return super().lessThan(left, right)
+
 
 class PackagesPage(QWidget):
     def __init__(
@@ -102,6 +134,10 @@ class PackagesPage(QWidget):
         self._packages: list[Package] = []
         self._busy = False
         self._job: JobHandle | None = None
+        self._version_cache: dict[PackageKey, list[str]] = {}
+        self._version_request = 0
+        self._versions_key: PackageKey | None = None
+        self._versions_failed = False
 
         title = QLabel("包管理")
         title.setObjectName("PageTitle")
@@ -110,6 +146,7 @@ class PackagesPage(QWidget):
         self._combo.setMinimumWidth(340)
 
         self._refresh_button = QPushButton("刷新")
+        self._update_all_button = QPushButton("全部更新")
         self._status = QLabel()
         self._status.setObjectName("StatusLabel")
 
@@ -117,6 +154,11 @@ class PackagesPage(QWidget):
         self._search.setPlaceholderText("搜索包名")
         self._search.setClearButtonEnabled(True)
         self._search.setFixedWidth(220)
+
+        self._conflict = QLabel()
+        self._conflict.setObjectName("WarningLabel")
+        self._conflict.setWordWrap(True)
+        self._conflict.setVisible(False)
 
         self._model = PackageTableModel(self)
         self._proxy = _PackageFilter(self)
@@ -137,9 +179,11 @@ class PackagesPage(QWidget):
         header = self._table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        self._table.setColumnWidth(1, 160)
-        self._table.setColumnWidth(2, 90)
+        header.setSectionResizeMode(_SIZE_COLUMN, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self._table.setColumnWidth(1, 150)
+        self._table.setColumnWidth(_SIZE_COLUMN, 100)
+        self._table.setColumnWidth(3, 90)
 
         self._install_input = QLineEdit()
         self._install_input.setPlaceholderText(
@@ -151,6 +195,11 @@ class PackagesPage(QWidget):
         self._source_combo.setFixedWidth(110)
         self._install_button = QPushButton("安装")
         self._install_button.setObjectName("Primary")
+
+        self._version_combo = ComboBox()
+        self._version_combo.setFixedWidth(180)
+        self._apply_version_button = QPushButton("切换版本")
+        self._upgrade_button = QPushButton("升级到最新")
         self._uninstall_button = QPushButton("卸载")
         self._cancel_button = QPushButton("取消")
         self._cancel_button.setVisible(False)
@@ -160,12 +209,13 @@ class PackagesPage(QWidget):
         self._log = QPlainTextEdit()
         self._log.setReadOnly(True)
         self._log.setMaximumHeight(180)
-        self._log.setPlaceholderText("安装或卸载时的命令输出会显示在这里。")
+        self._log.setPlaceholderText("安装、升级、卸载等操作的命令输出会显示在这里。")
 
         environment_row = QHBoxLayout()
         environment_row.setSpacing(10)
         environment_row.addWidget(self._combo)
         environment_row.addWidget(self._refresh_button)
+        environment_row.addWidget(self._update_all_button)
         environment_row.addStretch(1)
         environment_row.addWidget(self._status)
 
@@ -179,8 +229,15 @@ class PackagesPage(QWidget):
         install_row.addWidget(self._install_input, 1)
         install_row.addWidget(self._source_combo)
         install_row.addWidget(self._install_button)
-        install_row.addWidget(self._uninstall_button)
-        install_row.addWidget(self._cancel_button)
+
+        package_row = QHBoxLayout()
+        package_row.setSpacing(10)
+        package_row.addWidget(self._version_combo)
+        package_row.addWidget(self._apply_version_button)
+        package_row.addWidget(self._upgrade_button)
+        package_row.addStretch(1)
+        package_row.addWidget(self._uninstall_button)
+        package_row.addWidget(self._cancel_button)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -188,17 +245,25 @@ class PackagesPage(QWidget):
         layout.addWidget(title)
         layout.addLayout(environment_row)
         layout.addLayout(search_row)
+        layout.addWidget(self._conflict)
         layout.addWidget(self._table, 1)
         layout.addLayout(install_row)
+        layout.addLayout(package_row)
         layout.addWidget(log_label)
         layout.addWidget(self._log)
 
         self._combo.currentIndexChanged.connect(self._on_environment_changed)
         self._refresh_button.clicked.connect(self._reload)
+        self._update_all_button.clicked.connect(self._upgrade_all)
         self._search.textChanged.connect(self._proxy.set_needle)
         self._table.selectionModel().currentRowChanged.connect(
-            lambda _current, _previous: self._update_buttons()
+            lambda _current, _previous: self._on_selection_changed()
         )
+        self._version_combo.currentIndexChanged.connect(
+            lambda _index: self._update_buttons()
+        )
+        self._apply_version_button.clicked.connect(self._apply_version)
+        self._upgrade_button.clicked.connect(self._upgrade_latest)
         self._install_button.clicked.connect(self._install)
         self._uninstall_button.clicked.connect(self._uninstall)
         self._cancel_button.clicked.connect(self._cancel_stream)
@@ -249,6 +314,8 @@ class PackagesPage(QWidget):
         self._packages = []
         self._model.set_packages([])
         self._search.clear()
+        self._clear_versions()
+        self._set_conflict(None)
         self._update_buttons()
         if environment is None:
             self._status.setText("未选择环境")
@@ -262,25 +329,67 @@ class PackagesPage(QWidget):
         self._refresh_button.setEnabled(False)
         self._status.setText("正在读取包列表…")
         self._runner.submit(
-            lambda _cancel: self._service.list(environment),
-            on_done=lambda packages: self._on_packages(environment, packages),
-            on_error=lambda error: self._on_packages_failed(environment, error),
+            lambda _cancel: self._service.inspect(environment),
+            on_done=lambda snapshot: self._on_snapshot(environment, snapshot),
+            on_error=lambda error: self._on_snapshot_failed(environment, error),
         )
 
-    def _on_packages(self, environment: Environment, packages: list[Package]) -> None:
+    def _on_snapshot(self, environment: Environment, snapshot: PackageSnapshot) -> None:
         self._refresh_button.setEnabled(True)
         if not self._is_current(environment):
             return
-        self._packages = packages
-        self._model.set_packages(packages)
-        self._status.setText(f"共 {len(packages)} 个包")
+        selected = self._selected_package()
+        selected_key = (
+            (selected.name.lower(), selected.source) if selected is not None else None
+        )
+        selection = self._table.selectionModel()
+        selection.blockSignals(True)
+        try:
+            self._packages = snapshot.packages
+            self._model.set_packages(snapshot.packages)
+            self._restore_selection(selected_key)
+        finally:
+            selection.blockSignals(False)
+        self._set_conflict(snapshot.dependency_check)
+        self._status.setText(f"共 {len(snapshot.packages)} 个包")
+        self._sync_versions()
         self._update_buttons()
 
-    def _on_packages_failed(self, environment: Environment, error: Exception) -> None:
+    def _on_snapshot_failed(self, environment: Environment, error: Exception) -> None:
         self._refresh_button.setEnabled(True)
         if not self._is_current(environment):
             return
+        self._set_conflict(None)
         self._status.setText(f"读取失败：{error}")
+
+    def _restore_selection(self, selected_key: tuple[str, PackageSource] | None) -> None:
+        if selected_key is not None:
+            for row, package in enumerate(self._packages):
+                if (package.name.lower(), package.source) == selected_key:
+                    proxy_index = self._proxy.mapFromSource(self._model.index(row, 0))
+                    self._table.setCurrentIndex(proxy_index)
+                    self._table.scrollTo(proxy_index)
+                    return
+        self._table.selectionModel().clear()
+
+    def _set_conflict(self, check: DependencyCheck | None) -> None:
+        if check is None or check.ok:
+            self._conflict.clear()
+            self._conflict.setToolTip("")
+            self._conflict.setVisible(False)
+            return
+        if check.error:
+            self._conflict.setText(f"依赖检查不可用：{check.error}")
+            self._conflict.setToolTip(check.error)
+        else:
+            summary = (
+                f"pip check 发现 {len(check.issues)} 项依赖冲突：{check.issues[0]}"
+            )
+            if len(check.issues) > 1:
+                summary += f" 等 {len(check.issues)} 项"
+            self._conflict.setText(summary)
+            self._conflict.setToolTip("\n".join(check.issues))
+        self._conflict.setVisible(True)
 
     def _selected_package(self) -> Package | None:
         index = self._table.currentIndex()
@@ -288,19 +397,145 @@ class PackagesPage(QWidget):
             return None
         return self._model.package_at(self._proxy.mapToSource(index).row())
 
+    @staticmethod
+    def _package_key(environment: Environment, package: Package) -> PackageKey:
+        return (environment.key, package.name.lower(), package.source.value)
+
+    def _on_selection_changed(self) -> None:
+        self._sync_versions()
+        self._update_buttons()
+
+    def _clear_versions(self) -> None:
+        self._version_request += 1
+        self._versions_key = None
+        self._versions_failed = False
+        self._version_combo.blockSignals(True)
+        self._version_combo.clear()
+        self._version_combo.blockSignals(False)
+        self._version_combo.setEnabled(False)
+        self._version_combo.setToolTip("")
+
+    def _sync_versions(self) -> None:
+        environment = self._current_environment()
+        package = self._selected_package()
+        self._version_request += 1
+        request = self._version_request
+        self._versions_failed = False
+        self._version_combo.blockSignals(True)
+        self._version_combo.clear()
+        self._version_combo.blockSignals(False)
+        self._version_combo.setToolTip("")
+        if environment is None or package is None:
+            self._versions_key = None
+            self._version_combo.setEnabled(False)
+            return
+        key = self._package_key(environment, package)
+        self._versions_key = key
+        cached = self._version_cache.get(key)
+        if cached is not None:
+            self._populate_versions(package, cached)
+        elif self._busy or not environment.available:
+            self._fill_versions([(package.version, package.version)])
+        else:
+            self._fill_versions([("正在获取版本…", None)])
+            self._runner.submit(
+                lambda _cancel: self._service.versions(environment, package),
+                on_done=lambda versions: self._on_versions(
+                    environment, package, request, versions
+                ),
+                on_error=lambda error: self._on_versions_failed(
+                    environment, package, request, error
+                ),
+            )
+
+    def _fill_versions(self, items: list[tuple[str, str | None]]) -> None:
+        self._version_combo.blockSignals(True)
+        self._version_combo.clear()
+        for label, value in items:
+            self._version_combo.addItem(label, value)
+        self._version_combo.blockSignals(False)
+
+    def _populate_versions(self, package: Package, versions: list[str]) -> None:
+        candidates = list(dict.fromkeys(version for version in versions if version))
+        ordered = list(dict.fromkeys([*candidates, package.version]))
+        latest = candidates[0] if candidates else ""
+        items: list[tuple[str, str | None]] = []
+        for version in ordered:
+            tags: list[str] = []
+            if version == package.version:
+                tags.append("当前")
+            if version == latest:
+                tags.append("最新")
+            label = f"{version}（{'，'.join(tags)}）" if tags else version
+            items.append((label, version))
+        self._fill_versions(items)
+        current = self._version_combo.findData(package.version)
+        self._version_combo.blockSignals(True)
+        self._version_combo.setCurrentIndex(current if current >= 0 else 0)
+        self._version_combo.blockSignals(False)
+        self._version_combo.setToolTip(f"共 {len(candidates)} 个可选版本")
+
+    def _is_active_version_target(
+        self, environment: Environment, package: Package, request: int
+    ) -> bool:
+        if request != self._version_request or not self._is_current(environment):
+            return False
+        selected = self._selected_package()
+        return selected is not None and self._package_key(
+            environment, selected
+        ) == self._package_key(environment, package)
+
+    def _on_versions(
+        self, environment: Environment, package: Package, request: int, versions: list[str]
+    ) -> None:
+        if not self._is_active_version_target(environment, package, request):
+            return
+        self._version_cache[self._package_key(environment, package)] = versions
+        self._populate_versions(package, versions)
+        self._update_buttons()
+
+    def _on_versions_failed(
+        self, environment: Environment, package: Package, request: int, error: Exception
+    ) -> None:
+        if not self._is_active_version_target(environment, package, request):
+            return
+        self._versions_failed = True
+        self._fill_versions([("版本获取失败", None)])
+        self._version_combo.setToolTip(str(error))
+        self._update_buttons()
+
     def _update_buttons(self) -> None:
         environment = self._current_environment()
         available = (
             environment is not None and environment.available and not self._busy
         )
         is_conda = environment is not None and environment.kind is EnvKind.CONDA
+        package = self._selected_package()
         self._source_combo.setEnabled(available and is_conda)
         if environment is not None and not is_conda:
             self._source_combo.setCurrentIndex(
                 self._source_combo.findData(PackageSource.PYPI.value)
             )
         self._install_button.setEnabled(available)
-        self._uninstall_button.setEnabled(available and self._selected_package() is not None)
+        self._update_all_button.setEnabled(available and bool(self._packages))
+        self._uninstall_button.setEnabled(available and package is not None)
+        self._upgrade_button.setEnabled(available and package is not None)
+        version_ready = (
+            available
+            and package is not None
+            and environment is not None
+            and self._versions_key == self._package_key(environment, package)
+        )
+        selected_version = self._version_combo.currentData()
+        self._version_combo.setEnabled(
+            version_ready and (selected_version is not None or self._versions_failed)
+        )
+        self._apply_version_button.setEnabled(
+            version_ready
+            and package is not None
+            and selected_version is not None
+            and selected_version != package.version
+        )
 
     def _install(self) -> None:
         environment = self._current_environment()
@@ -336,15 +571,69 @@ class PackagesPage(QWidget):
             lambda log, cancel: self._service.uninstall(environment, package, log, cancel),
         )
 
+    def _upgrade_latest(self) -> None:
+        environment = self._current_environment()
+        package = self._selected_package()
+        if environment is None or package is None:
+            return
+        self._run_stream(
+            "升级",
+            lambda log, cancel: self._service.upgrade(
+                environment, package, None, log, cancel
+            ),
+        )
+
+    def _apply_version(self) -> None:
+        environment = self._current_environment()
+        package = self._selected_package()
+        version = self._version_combo.currentData()
+        if (
+            environment is None
+            or package is None
+            or not isinstance(version, str)
+            or version == package.version
+        ):
+            return
+        self._run_stream(
+            "切换版本",
+            lambda log, cancel: self._service.upgrade(
+                environment, package, version, log, cancel
+            ),
+        )
+
+    def _upgrade_all(self) -> None:
+        environment = self._current_environment()
+        if environment is None or not self._packages:
+            return
+        detail = (
+            "将先更新 conda 包，再更新 PyPI 包。"
+            if environment.kind is EnvKind.CONDA
+            else "将更新所有过期的 PyPI 包。"
+        )
+        confirmed = QMessageBox.question(
+            self,
+            "全部更新",
+            f"确定更新「{environment.name}」中的全部包？\n{detail}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirmed != QMessageBox.StandardButton.Yes:
+            return
+        packages = list(self._packages)
+        self._run_stream(
+            "全部更新",
+            lambda log, cancel: self._service.upgrade_all(
+                environment, packages, log, cancel
+            ),
+        )
+
     def _run_stream(self, action: str, work: Callable[[LineSink, CancelToken], None]) -> None:
         self._busy = True
         self._combo.setEnabled(False)
-        self._source_combo.setEnabled(False)
         self._refresh_button.setEnabled(False)
-        self._install_button.setEnabled(False)
-        self._uninstall_button.setEnabled(False)
         self._cancel_button.setEnabled(True)
         self._cancel_button.setVisible(True)
+        self._update_buttons()
         self._status.setText(f"正在{action}…")
         self._log.clear()
         self._job = self._runner.submit_stream(

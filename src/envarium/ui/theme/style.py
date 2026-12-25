@@ -57,6 +57,10 @@ QLabel#DangerText {
     color: $danger;
     font-weight: 600;
 }
+QLabel#WarningLabel {
+    color: $warning;
+    font-weight: 600;
+}
 QLabel#SectionTitle {
     font-weight: 600;
 }

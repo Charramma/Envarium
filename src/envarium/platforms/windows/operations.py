@@ -14,16 +14,20 @@ from envarium.core.cancellation import CancelToken
 from envarium.core.errors import AppError, ErrorKind, classify_os_error
 from envarium.core.models import (
     CondaChannel,
+    DependencyCheck,
     Environment,
     EnvKind,
     Package,
     PackageSource,
     TerminalKind,
 )
+from envarium.core.naming import normalize_dist_name
 from envarium.core.ports import LineSink
+from envarium.core.versions import sort_versions
 from envarium.infrastructure.subprocess_runner import CommandResult, SubprocessRunner
 from envarium.platforms.windows.conda_adapter import conda_root, find_conda
 from envarium.platforms.windows.filesystem import remove_tree, rename_directory
+from envarium.platforms.windows.package_metadata import archive_sizes, installed_sizes
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +35,30 @@ _CREATE_TIMEOUT = 1200.0
 _QUERY_TIMEOUT = 180.0
 _PACKAGE_TIMEOUT = 1800.0
 _NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+_AVAILABLE_VERSIONS_RE = re.compile(r"Available versions:\s*(.+)")
+
+
+def _parse_pip_versions_json(payload: str) -> list[str] | None:
+    try:
+        data = json.loads(payload)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("versions")
+    if isinstance(raw, dict):
+        raw = list(raw)
+    if not isinstance(raw, list):
+        return None
+    return [str(version) for version in raw]
+
+
+def _parse_pip_versions_text(output: str) -> list[str]:
+    for line in output.splitlines():
+        match = _AVAILABLE_VERSIONS_RE.search(line)
+        if match:
+            return [part.strip() for part in match.group(1).split(",") if part.strip()]
+    return []
 
 
 def _check(result: CommandResult) -> CommandResult:
@@ -232,7 +260,7 @@ class WindowsOperations:
                     timeout=_QUERY_TIMEOUT,
                 )
             )
-            return self._parse_conda_packages(result.stdout)
+            return self._parse_conda_packages(result.stdout, environment.path)
 
         result = _check(
             self._runner.run(
@@ -240,33 +268,53 @@ class WindowsOperations:
                 timeout=_QUERY_TIMEOUT,
             )
         )
-        return self._parse_pip_packages(result.stdout)
+        return self._parse_pip_packages(result.stdout, environment.path)
 
     @staticmethod
-    def _parse_conda_packages(payload: str) -> list[Package]:
-        return [
-            Package(
-                name=str(item.get("name", "")),
-                version=str(item.get("version", "")),
-                source=PackageSource.PYPI
-                if str(item.get("channel", "")).lower() == PackageSource.PYPI.value
-                else PackageSource.CONDA,
+    def _parse_conda_packages(payload: str, environment_path: Path) -> list[Package]:
+        installed = installed_sizes(environment_path)
+        archive = archive_sizes(environment_path)
+        packages: list[Package] = []
+        for item in _load_items(payload):
+            name = str(item.get("name", ""))
+            if not name:
+                continue
+            key = normalize_dist_name(name)
+            size = installed.get(key)
+            size_from_archive = False
+            if size is None:
+                size = archive.get(key)
+                size_from_archive = size is not None
+            packages.append(
+                Package(
+                    name=name,
+                    version=str(item.get("version", "")),
+                    source=PackageSource.PYPI
+                    if str(item.get("channel", "")).lower() == PackageSource.PYPI.value
+                    else PackageSource.CONDA,
+                    size_bytes=size,
+                    size_from_archive=size_from_archive,
+                )
             )
-            for item in _load_items(payload)
-            if item.get("name")
-        ]
+        return packages
 
     @staticmethod
-    def _parse_pip_packages(payload: str) -> list[Package]:
-        return [
-            Package(
-                name=str(item.get("name", "")),
-                version=str(item.get("version", "")),
-                source=PackageSource.PYPI,
+    def _parse_pip_packages(payload: str, environment_path: Path) -> list[Package]:
+        installed = installed_sizes(environment_path)
+        packages: list[Package] = []
+        for item in _load_items(payload):
+            name = str(item.get("name", ""))
+            if not name:
+                continue
+            packages.append(
+                Package(
+                    name=name,
+                    version=str(item.get("version", "")),
+                    source=PackageSource.PYPI,
+                    size_bytes=installed.get(normalize_dist_name(name)),
+                )
             )
-            for item in _load_items(payload)
-            if item.get("name")
-        ]
+        return packages
 
     def install(
         self,
@@ -297,6 +345,151 @@ class WindowsOperations:
         else:
             command = [environment.interpreter, "-m", "pip", "uninstall", "-y", package.name]
         self._run_stream(command, environment, log, action="卸载", cancel=cancel)
+
+    def upgrade(
+        self,
+        environment: Environment,
+        package: Package,
+        version: str | None,
+        log: LineSink,
+        cancel: CancelToken,
+    ) -> None:
+        if environment.kind is EnvKind.CONDA and package.source is PackageSource.CONDA:
+            if version:
+                command = [
+                    self._conda(),
+                    "install",
+                    "-y",
+                    "-p",
+                    str(environment.path),
+                    f"{package.name}={version}",
+                ]
+            else:
+                command = [
+                    self._conda(),
+                    "update",
+                    "-y",
+                    "-p",
+                    str(environment.path),
+                    package.name,
+                ]
+        else:
+            spec = f"{package.name}=={version}" if version else package.name
+            command = [environment.interpreter, "-m", "pip", "install", "--upgrade", spec]
+        self._run_stream(command, environment, log, action="升级", cancel=cancel)
+
+    def upgrade_all(
+        self,
+        environment: Environment,
+        packages: Sequence[Package],
+        log: LineSink,
+        cancel: CancelToken,
+    ) -> None:
+        conda_packages = [p for p in packages if p.source is PackageSource.CONDA]
+        pypi_packages = [p for p in packages if p.source is PackageSource.PYPI]
+        if environment.kind is EnvKind.CONDA and conda_packages:
+            self._run_stream(
+                [self._conda(), "update", "-y", "-p", str(environment.path), "--all"],
+                environment,
+                log,
+                action="更新 conda 包",
+                cancel=cancel,
+            )
+        if environment.kind is EnvKind.CONDA and not pypi_packages:
+            if not conda_packages:
+                log("没有可更新的包。")
+            return
+        outdated = _check(
+            self._runner.run(
+                [environment.interpreter, "-m", "pip", "list", "--outdated", "--format=json"],
+                timeout=_QUERY_TIMEOUT,
+                cancel=cancel,
+            )
+        )
+        names = [
+            str(item.get("name", ""))
+            for item in _load_items(outdated.stdout)
+            if item.get("name")
+        ]
+        if environment.kind is EnvKind.CONDA:
+            # pip 也会看到 conda 管理的包，只更新确实由 PyPI 安装的那些
+            allowed = {normalize_dist_name(p.name) for p in pypi_packages}
+            names = [name for name in names if normalize_dist_name(name) in allowed]
+        if not names:
+            log("PyPI 包均为最新版本。")
+            return
+        log("正在更新 PyPI 包：" + "、".join(names))
+        self._run_stream(
+            [environment.interpreter, "-m", "pip", "install", "--upgrade", *names],
+            environment,
+            log,
+            action="更新 PyPI 包",
+            cancel=cancel,
+        )
+
+    def list_package_versions(self, environment: Environment, package: Package) -> list[str]:
+        if environment.kind is EnvKind.CONDA and package.source is PackageSource.CONDA:
+            result = _check(
+                self._runner.run(
+                    [self._conda(), "search", package.name, "--json"],
+                    timeout=_QUERY_TIMEOUT,
+                )
+            )
+            try:
+                payload = json.loads(result.stdout)
+            except json.JSONDecodeError as error:
+                raise AppError(
+                    "无法解析 conda 版本列表。", detail=result.stdout[-2000:]
+                ) from error
+            if not isinstance(payload, dict):
+                return []
+            return sort_versions(
+                str(item.get("version", ""))
+                for items in payload.values()
+                if isinstance(items, list)
+                for item in items
+                if isinstance(item, dict)
+            )
+        return self._pip_package_versions(environment, package.name)
+
+    def _pip_package_versions(self, environment: Environment, name: str) -> list[str]:
+        base = [environment.interpreter, "-m", "pip", "index", "versions", name]
+        result = self._runner.run([*base, "--json"], timeout=_QUERY_TIMEOUT)
+        versions = _parse_pip_versions_json(result.stdout) if result.ok else None
+        if versions is not None:
+            return sort_versions(versions)
+        combined = f"{result.stdout}\n{result.stderr}".lower()
+        if "no such option" in combined or "unknown option" in combined:
+            result = self._runner.run(base, timeout=_QUERY_TIMEOUT)
+            if not result.ok:
+                detail = (result.stderr or result.stdout).strip()[-1000:]
+                raise AppError(f"无法获取 {name} 的可用版本。", detail=detail)
+            return sort_versions(_parse_pip_versions_text(result.stdout))
+        if not result.ok:
+            detail = (result.stderr or result.stdout).strip()[-1000:]
+            raise AppError(f"无法获取 {name} 的可用版本。", detail=detail)
+        return sort_versions(_parse_pip_versions_text(result.stdout))
+
+    def check_dependencies(self, environment: Environment) -> DependencyCheck:
+        result = self._runner.run(
+            [environment.interpreter, "-m", "pip", "check"],
+            timeout=_QUERY_TIMEOUT,
+        )
+        if result.ok:
+            return DependencyCheck()
+        output = "\n".join(
+            part.strip() for part in (result.stdout, result.stderr) if part.strip()
+        )
+        lowered = output.lower()
+        if "no module named pip" in lowered or "no module named 'pip'" in lowered:
+            return DependencyCheck(error="未安装 pip，无法执行依赖检查。")
+        issues = [line.strip() for line in output.splitlines() if line.strip()]
+        if not issues:
+            raise AppError(
+                f"依赖检查失败（返回码 {result.returncode}）。",
+                detail=(result.stderr or result.stdout).strip()[-1000:],
+            )
+        return DependencyCheck(issues=issues)
 
     def _run_stream(
         self,

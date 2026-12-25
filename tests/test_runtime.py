@@ -134,6 +134,56 @@ def test_upgrade_conda_raises_and_mentions_running_terminals(
         )
 
 
+def test_clean_pip_cache_runs_purge(tmp_path: Path, fake_runner) -> None:
+    interpreter = tmp_path / "python.exe"
+    interpreter.write_bytes(b"")
+    command = (str(interpreter), "-m", "pip", "cache", "purge")
+    runner = fake_runner(stream_lines={command: ["Files removed: 3"]})
+    lines: list[str] = []
+
+    WindowsRuntimeProbe(runner).clean_pip_cache(interpreter, lines.append, CancelToken())
+
+    assert runner.calls == [command]
+    assert lines == ["Files removed: 3"]
+
+
+def test_clean_pip_cache_raises_when_command_fails(tmp_path: Path, fake_runner) -> None:
+    interpreter = tmp_path / "python.exe"
+    interpreter.write_bytes(b"")
+    command = (str(interpreter), "-m", "pip", "cache", "purge")
+    runner = fake_runner(stream_returncodes={command: 1})
+
+    with pytest.raises(AppError):
+        WindowsRuntimeProbe(runner).clean_pip_cache(
+            interpreter, lambda _line: None, CancelToken()
+        )
+
+
+def test_clean_conda_removes_all_caches(tmp_path: Path, fake_runner) -> None:
+    conda = tmp_path / "Scripts" / "conda.exe"
+    conda.parent.mkdir(parents=True)
+    conda.write_bytes(b"")
+    command = (str(conda), "clean", "--all", "-y")
+    runner = fake_runner(stream_lines={command: ["Removed 10 packages"]})
+    lines: list[str] = []
+
+    WindowsRuntimeProbe(runner).clean_conda(conda, lines.append, CancelToken())
+
+    assert runner.calls == [command]
+    assert lines == ["Removed 10 packages"]
+
+
+def test_clean_conda_raises_when_command_fails(tmp_path: Path, fake_runner) -> None:
+    conda = tmp_path / "Scripts" / "conda.exe"
+    conda.parent.mkdir(parents=True)
+    conda.write_bytes(b"")
+    command = (str(conda), "clean", "--all", "-y")
+    runner = fake_runner(stream_returncodes={command: 1})
+
+    with pytest.raises(AppError, match="关闭占用 conda"):
+        WindowsRuntimeProbe(runner).clean_conda(conda, lambda _line: None, CancelToken())
+
+
 def test_has_externally_managed_marker_detects_pep668_file(tmp_path: Path) -> None:
     marker = tmp_path / "Lib" / "EXTERNALLY-MANAGED"
     marker.parent.mkdir(parents=True)

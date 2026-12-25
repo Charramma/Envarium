@@ -11,6 +11,7 @@ from envarium.core.mirror_presets import Mirror
 from envarium.core.models import (
     CondaChannel,
     CondaRuntime,
+    DependencyCheck,
     Environment,
     EnvironmentLibraryState,
     EnvironmentMetrics,
@@ -45,6 +46,10 @@ class PlatformProvider(Protocol):
 
     def directory_metrics(self, path: Path) -> EnvironmentMetrics:
         """遍历环境目录并返回占用统计。"""
+        ...
+
+    def is_orphaned(self, environment: Environment) -> bool:
+        """判断环境是否已失去运行基础（例如 venv 的基础解释器不存在）。"""
         ...
 
 
@@ -97,6 +102,27 @@ class EnvironmentOperator(Protocol):
         self, environment: Environment, package: Package, log: LineSink, cancel: CancelToken
     ) -> None: ...
 
+    def upgrade(
+        self,
+        environment: Environment,
+        package: Package,
+        version: str | None,
+        log: LineSink,
+        cancel: CancelToken,
+    ) -> None: ...
+
+    def upgrade_all(
+        self,
+        environment: Environment,
+        packages: Sequence[Package],
+        log: LineSink,
+        cancel: CancelToken,
+    ) -> None: ...
+
+    def list_package_versions(self, environment: Environment, package: Package) -> list[str]: ...
+
+    def check_dependencies(self, environment: Environment) -> DependencyCheck: ...
+
     def activation_command(self, environment: Environment, terminal: TerminalKind) -> str: ...
 
     def open_terminal(self, environment: Environment, terminal: TerminalKind) -> None: ...
@@ -126,3 +152,7 @@ class RuntimeProbe(Protocol):
     def upgrade_pip(self, interpreter: Path, log: LineSink, cancel: CancelToken) -> None: ...
 
     def upgrade_conda(self, executable: Path, log: LineSink, cancel: CancelToken) -> None: ...
+
+    def clean_pip_cache(self, interpreter: Path, log: LineSink, cancel: CancelToken) -> None: ...
+
+    def clean_conda(self, executable: Path, log: LineSink, cancel: CancelToken) -> None: ...

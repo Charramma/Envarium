@@ -67,6 +67,7 @@ class Environment(BaseModel):
     interpreter: Path
     is_base: bool = False
     available: bool = True
+    orphaned: bool = False
     on_path: bool = False
 
     @property
@@ -102,6 +103,50 @@ class Package(BaseModel):
     name: str
     version: str
     source: PackageSource = PackageSource.CONDA
+    size_bytes: int | None = None
+    size_from_archive: bool = False
+
+
+class DependencyCheck(BaseModel):
+    """pip check 的结果：冲突明细，或检查本身不可用的原因。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    issues: list[str] = Field(default_factory=list)
+    error: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return not self.issues and not self.error
+
+
+class PackageSnapshot(BaseModel):
+    """包管理页一次读取的全部内容：已安装包与依赖一致性。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    packages: list[Package] = Field(default_factory=list)
+    dependency_check: DependencyCheck = Field(default_factory=DependencyCheck)
+
+
+class DuplicatePackage(BaseModel):
+    """在多个环境中重复安装的包。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    environment_count: int
+    versions: list[str] = Field(default_factory=list)
+
+
+class HygieneReport(BaseModel):
+    """跨环境包扫描结果：重复包统计与扫描覆盖情况。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    duplicate_packages: list[DuplicatePackage] = Field(default_factory=list)
+    scanned_environments: int = 0
+    skipped_environments: list[str] = Field(default_factory=list)
 
 
 class EnvironmentMetrics(BaseModel):
