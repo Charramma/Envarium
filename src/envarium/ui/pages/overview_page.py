@@ -18,14 +18,12 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from shiboken6 import isValid
 
 from envarium.core.cancellation import CancelToken
 from envarium.core.models import (
     CondaRuntime,
     Environment,
     EnvironmentMetrics,
-    HygieneReport,
     OverviewData,
     PythonToolchain,
 )
@@ -71,13 +69,10 @@ class OverviewPage(QWidget):
         self._runner = runner
         self._environments: list[Environment] = []
         self._metrics: dict[str, EnvironmentMetrics] = {}
+        self._data: OverviewData | None = None
         self._probed_keys: tuple[tuple[str, str, bool, bool], ...] | None = None
         self._probe_token = 0
         self._job: JobHandle | None = None
-        self._hygiene_token = 0
-        self._hygiene_report: HygieneReport | None = None
-        self._hygiene_loading = False
-        self._hygiene_error = ""
         self._pip_interpreter: Path | None = None
         self._conda_runtime: CondaRuntime | None = None
         self._cleaning_orphans = False
@@ -134,7 +129,6 @@ class OverviewPage(QWidget):
         if keys == self._probed_keys:
             return
         self._probe()
-        self._probe_hygiene()
 
     def set_metrics(self, metrics: dict[str, EnvironmentMetrics]) -> None:
         """接收环境页异步计算的磁盘占用统计。"""
@@ -143,7 +137,6 @@ class OverviewPage(QWidget):
 
     def refresh(self) -> None:
         self._probe()
-        self._probe_hygiene()
         self.refresh_requested.emit()
 
     def _environment_keys(self) -> tuple[tuple[str, str, bool, bool], ...]:
@@ -179,38 +172,10 @@ class OverviewPage(QWidget):
             on_error=lambda error: self._show_error(token, error),
         )
 
-    def _probe_hygiene(self) -> None:
-        self._hygiene_token += 1
-        token = self._hygiene_token
-        environments = list(self._environments)
-        self._hygiene_loading = True
-        self._hygiene_report = None
-        self._hygiene_error = ""
-        self._render_hygiene()
-        self._runner.submit(
-            lambda cancel: self._service.hygiene(environments, cancel),
-            on_done=lambda report: self._on_hygiene(token, report),
-            on_error=lambda error: self._on_hygiene_failed(token, error),
-        )
-
-    def _on_hygiene(self, token: int, report: HygieneReport) -> None:
-        if token != self._hygiene_token:
-            return
-        self._hygiene_report = report
-        self._hygiene_loading = False
-        self._render_hygiene()
-
-    def _on_hygiene_failed(self, token: int, error: Exception) -> None:
-        if token != self._hygiene_token:
-            return
-        logger.warning("统计跨环境重复包失败：%s", error)
-        self._hygiene_loading = False
-        self._hygiene_error = str(error)
-        self._render_hygiene()
-
     def _show_data(self, token: int, data: OverviewData) -> None:
         if token != self._probe_token:
             return
+        self._data = data
         self._probed_keys = self._environment_keys()
         self._conda_runtime = data.conda
         self._pip_interpreter = next(
@@ -262,8 +227,8 @@ class OverviewPage(QWidget):
         pip_button = QPushButton("清理 pip 缓存")
         pip_button.setEnabled(self._pip_interpreter is not None and self._job is None)
         pip_button.clicked.connect(
-            lambda _checked=False, target=pip_button, interpreter=self._pip_interpreter: (
-                self._clean_pip_cache(interpreter, target)
+            lambda _checked=False, interpreter=self._pip_interpreter: (
+                self._clean_pip_cache(interpreter)
             )
         )
         pip_row.addWidget(pip_button)
@@ -279,9 +244,7 @@ class OverviewPage(QWidget):
         conda_button = QPushButton("清理 conda 缓存")
         conda_button.setEnabled(self._conda_runtime is not None and self._job is None)
         conda_button.clicked.connect(
-            lambda _checked=False, target=conda_button, runtime=self._conda_runtime: (
-                self._clean_conda(runtime, target)
-            )
+            lambda _checked=False, runtime=self._conda_runtime: self._clean_conda(runtime)
         )
         conda_row.addWidget(conda_button)
         body.addLayout(conda_row)
@@ -304,7 +267,7 @@ class OverviewPage(QWidget):
                 not self._cleaning_orphans and self._job is None
             )
             clean_button.clicked.connect(
-                lambda _checked=False, target=clean_button: self._clean_orphans(target)
+                lambda _checked=False: self._clean_orphans()
             )
             orphan_row.addWidget(clean_button)
             body.addLayout(orphan_row)
@@ -327,57 +290,6 @@ class OverviewPage(QWidget):
             orphan_row.addWidget(self._hint("没有失效或孤儿环境。"))
             orphan_row.addStretch(1)
             body.addLayout(orphan_row)
-
-        body.addWidget(self._separator())
-        if self._hygiene_loading:
-            body.addWidget(self._hint("正在统计跨环境重复包…"))
-            return
-        if self._hygiene_error:
-            label = self._hint(f"重复包统计失败：{self._hygiene_error}")
-            label.setToolTip(self._hygiene_error)
-            body.addWidget(label)
-            return
-        if self._hygiene_report is None:
-            body.addWidget(self._hint("等待环境列表后开始统计跨环境重复包。"))
-            return
-        report = self._hygiene_report
-        if not report.duplicate_packages:
-            body.addWidget(
-                self._hint(
-                    f"已扫描 {report.scanned_environments} 个环境，未发现跨环境重复包。"
-                )
-            )
-        else:
-            body.addWidget(
-                self._text(
-                    f"{len(report.duplicate_packages)} 个包在多个环境中重复安装"
-                    f"（已扫描 {report.scanned_environments} 个环境）",
-                    "SectionTitle",
-                )
-            )
-            for item in report.duplicate_packages[:10]:
-                row = QHBoxLayout()
-                row.setSpacing(10)
-                row.addWidget(self._text(item.name))
-                row.addWidget(self._hint(f"{item.environment_count} 个环境"))
-                row.addStretch(1)
-                versions = " / ".join(item.versions) if item.versions else "版本未知"
-                row.addWidget(self._hint(versions))
-                body.addLayout(row)
-            if len(report.duplicate_packages) > 10:
-                body.addWidget(
-                    self._hint(
-                        "按安装环境数排序，仅显示前 10 项，"
-                        f"共 {len(report.duplicate_packages)} 项。"
-                    )
-                )
-        if report.skipped_environments:
-            skipped = "、".join(report.skipped_environments)
-            hint = self._hint(
-                f"{len(report.skipped_environments)} 个环境读取失败已跳过：{skipped}"
-            )
-            hint.setToolTip(skipped)
-            body.addWidget(hint)
 
     def _render_usage(self) -> None:
         body = self._usage_body
@@ -465,9 +377,7 @@ class OverviewPage(QWidget):
             and self._job is None
         )
         button.clicked.connect(
-            lambda _checked=False, item=toolchain, target=button: self._upgrade_pip(
-                item, target
-            )
+            lambda _checked=False, item=toolchain: self._upgrade_pip(item)
         )
         row.addWidget(button)
         return row
@@ -486,9 +396,7 @@ class OverviewPage(QWidget):
         button = QPushButton("升级 conda")
         button.setEnabled(self._job is None)
         button.clicked.connect(
-            lambda _checked=False, target=button, runtime=data.conda: self._upgrade_conda(
-                runtime, target
-            )
+            lambda _checked=False, runtime=data.conda: self._upgrade_conda(runtime)
         )
         row.addWidget(button)
         self._conda_body.addLayout(row)
@@ -526,18 +434,16 @@ class OverviewPage(QWidget):
             body.addLayout(row)
             body.addWidget(self._hint(str(environment.path)))
 
-    def _upgrade_pip(self, toolchain: PythonToolchain, button: QPushButton) -> None:
+    def _upgrade_pip(self, toolchain: PythonToolchain) -> None:
         self._start_task(
-            button,
             running=f"正在升级 Python {toolchain.environment.version} 的 pip…",
             failure="升级 pip 失败",
             success="pip 已升级",
             work=lambda log, cancel: self._service.upgrade_pip(toolchain, log, cancel),
         )
 
-    def _upgrade_conda(self, runtime: CondaRuntime, button: QPushButton) -> None:
+    def _upgrade_conda(self, runtime: CondaRuntime) -> None:
         self._start_task(
-            button,
             running="正在升级 conda…",
             failure="升级 conda 失败",
             success="conda 已升级",
@@ -546,7 +452,7 @@ class OverviewPage(QWidget):
             ),
         )
 
-    def _clean_pip_cache(self, interpreter: Path | None, button: QPushButton) -> None:
+    def _clean_pip_cache(self, interpreter: Path | None) -> None:
         if interpreter is None:
             return
         confirmed = QMessageBox.question(
@@ -559,7 +465,6 @@ class OverviewPage(QWidget):
         if confirmed != QMessageBox.StandardButton.Yes:
             return
         self._start_task(
-            button,
             running="正在清理 pip 缓存…",
             failure="清理 pip 缓存失败",
             success="pip 缓存已清理",
@@ -568,7 +473,7 @@ class OverviewPage(QWidget):
             ),
         )
 
-    def _clean_conda(self, runtime: CondaRuntime | None, button: QPushButton) -> None:
+    def _clean_conda(self, runtime: CondaRuntime | None) -> None:
         if runtime is None:
             return
         confirmed = QMessageBox.question(
@@ -581,7 +486,6 @@ class OverviewPage(QWidget):
         if confirmed != QMessageBox.StandardButton.Yes:
             return
         self._start_task(
-            button,
             running="正在清理 conda 缓存…",
             failure="清理 conda 缓存失败",
             success="conda 缓存已清理",
@@ -590,8 +494,11 @@ class OverviewPage(QWidget):
             ),
         )
 
-    def _clean_orphans(self, button: QPushButton) -> None:
-        if self._cleaning_orphans or self._job is not None:
+    def _clean_orphans(self) -> None:
+        if self._cleaning_orphans:
+            return
+        if self._job is not None:
+            self._status.setText("已有任务在进行，请等待或取消。")
             return
         orphans = [
             environment
@@ -612,7 +519,7 @@ class OverviewPage(QWidget):
             return
         self._cleaning_orphans = True
         self._pending_orphan_count = len(orphans)
-        button.setEnabled(False)
+        self._render_hygiene()
         self._status.setText(f"正在清理 {len(orphans)} 个环境记录…")
         self._runner.submit(
             lambda _cancel: self._environment_service.forget_many(orphans),
@@ -626,6 +533,7 @@ class OverviewPage(QWidget):
         self._pending_orphan_count = 0
         self.environments_cleaned.emit(remaining)
         self._status.setText(f"已清理 {count} 个环境记录")
+        self._render_hygiene()
 
     def _on_orphans_failed(self, error: Exception) -> None:
         self._cleaning_orphans = False
@@ -636,7 +544,6 @@ class OverviewPage(QWidget):
 
     def _start_task(
         self,
-        button: QPushButton,
         *,
         running: str,
         failure: str,
@@ -646,7 +553,6 @@ class OverviewPage(QWidget):
         if self._job is not None:
             self._status.setText("已有任务在进行，请等待或取消。")
             return
-        button.setEnabled(False)
         self._status.setText(running)
         self._cancel_button.setEnabled(True)
         self._cancel_button.setVisible(True)
@@ -654,9 +560,17 @@ class OverviewPage(QWidget):
             work,
             on_line=lambda _line: None,
             on_done=lambda _result: self._task_finished(success),
-            on_error=lambda error: self._task_failed(button, failure, error),
-            on_cancelled=lambda: self._task_cancelled(button),
+            on_error=lambda error: self._task_failed(failure, error),
+            on_cancelled=self._task_cancelled,
         )
+        self._refresh_task_controls()
+
+    def _refresh_task_controls(self) -> None:
+        """按当前任务状态重建操作按钮，避免持有跨事件循环的控件引用。"""
+        if self._data is not None:
+            self._render_pythons(self._data)
+            self._render_conda(self._data)
+        self._render_hygiene()
 
     def _cancel_task(self) -> None:
         if self._job is None:
@@ -670,23 +584,20 @@ class OverviewPage(QWidget):
         self._status.setText(status)
         self._probe()
 
-    def _task_cancelled(self, button: QPushButton) -> None:
+    def _task_cancelled(self) -> None:
         self._close_task()
-        if isValid(button):
-            button.setEnabled(True)
         self._status.setText("已取消")
         self._probe()
 
-    def _task_failed(self, button: QPushButton, title: str, error: Exception) -> None:
+    def _task_failed(self, title: str, error: Exception) -> None:
         self._close_task()
-        if isValid(button):
-            button.setEnabled(True)
         self._status.setText(title)
         QMessageBox.critical(self, title, str(error))
 
     def _close_task(self) -> None:
         self._job = None
         self._cancel_button.setVisible(False)
+        self._refresh_task_controls()
 
     @staticmethod
     def _text(value: str, object_name: str = "DetailValue") -> QLabel:

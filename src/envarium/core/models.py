@@ -129,26 +129,6 @@ class PackageSnapshot(BaseModel):
     dependency_check: DependencyCheck = Field(default_factory=DependencyCheck)
 
 
-class DuplicatePackage(BaseModel):
-    """在多个环境中重复安装的包。"""
-
-    model_config = ConfigDict(frozen=True)
-
-    name: str
-    environment_count: int
-    versions: list[str] = Field(default_factory=list)
-
-
-class HygieneReport(BaseModel):
-    """跨环境包扫描结果：重复包统计与扫描覆盖情况。"""
-
-    model_config = ConfigDict(frozen=True)
-
-    duplicate_packages: list[DuplicatePackage] = Field(default_factory=list)
-    scanned_environments: int = 0
-    skipped_environments: list[str] = Field(default_factory=list)
-
-
 class EnvironmentMetrics(BaseModel):
     """环境目录的占用空间、最近修改时间与可写性。"""
 

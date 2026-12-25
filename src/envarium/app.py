@@ -54,7 +54,7 @@ def main() -> int:
         environment_service = EnvironmentService(
             WindowsProvider(runner), operations, config_store
         )
-        overview_service = OverviewService(WindowsRuntimeProbe(runner), operations)
+        overview_service = OverviewService(WindowsRuntimeProbe(runner))
         package_service = PackageService(operations)
         mirror_service = MirrorService(WindowsMirrorConfig(runner))
         window = MainWindow(
