@@ -1,9 +1,17 @@
 from __future__ import annotations
 
+import json
+from datetime import datetime
 from pathlib import Path
 
-from envarium.core.models import Environment, EnvKind, TerminalKind
-from envarium.infrastructure.config_store import AppConfig, ConfigStore, Theme
+from envarium.core.models import (
+    Environment,
+    EnvironmentMetrics,
+    EnvKind,
+    MetricsCacheEntry,
+    TerminalKind,
+)
+from envarium.infrastructure.config_store import AppConfig, ConfigStore, DerivedCache, Theme
 
 
 def test_missing_config_returns_defaults(tmp_path: Path) -> None:
@@ -25,8 +33,8 @@ def test_config_roundtrip(tmp_path: Path) -> None:
         AppConfig(
             theme=Theme.DARK,
             terminal=TerminalKind.CMD,
-            manual_environments=[environment],
-            known_environments=[environment],
+            manual_paths=[environment.path],
+            cache=DerivedCache(environments={environment.key: environment}),
         )
     )
 
@@ -34,5 +42,57 @@ def test_config_roundtrip(tmp_path: Path) -> None:
 
     assert loaded.theme is Theme.DARK
     assert loaded.terminal is TerminalKind.CMD
-    assert loaded.manual_environments == [environment]
-    assert loaded.known_environments == [environment]
+    assert loaded.manual_paths == [environment.path]
+    assert loaded.cache.environments == {environment.key: environment}
+
+
+def test_update_preserves_metrics_and_other_fields(tmp_path: Path) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    entry = MetricsCacheEntry(
+        signature=(1, 2, 3),
+        metrics=EnvironmentMetrics(
+            size_bytes=64,
+            modified_at=datetime(2026, 1, 2, 3, 4, 5),
+            writable=True,
+        ),
+    )
+    store.save(AppConfig(theme=Theme.DARK))
+    store.update(
+        lambda config: config.model_copy(
+            update={
+                "cache": config.cache.model_copy(update={"metrics": {"env": entry}})
+            }
+        )
+    )
+
+    updated = store.update(
+        lambda config: config.model_copy(update={"terminal": TerminalKind.CMD})
+    )
+
+    assert updated.cache.metrics == {"env": entry}
+    loaded = store.load()
+    assert loaded.theme is Theme.DARK
+    assert loaded.terminal is TerminalKind.CMD
+    assert loaded.cache.metrics == {"env": entry}
+    assert loaded.cache.metrics["env"].signature == (1, 2, 3)
+
+
+def test_legacy_environment_snapshots_are_ignored(tmp_path: Path) -> None:
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "theme": "dark",
+                "manual_environments": [{"name": "old"}],
+                "known_environments": [{"name": "old"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    config = ConfigStore(path).load()
+
+    assert config.theme is Theme.DARK
+    assert config.manual_paths == []
+    assert config.cache.environments == {}
+    assert config.cache.metrics == {}

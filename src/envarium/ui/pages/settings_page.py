@@ -134,16 +134,18 @@ class SettingsPage(QWidget):
         theme = Theme(self._theme_combo.itemData(index))
         if theme == self._config.theme:
             return
-        self._config.theme = theme
-        self._config_store.save(self._config)
+        self._config = self._config_store.update(
+            lambda config: config.model_copy(update={"theme": theme})
+        )
         self.theme_changed.emit(theme)
 
     def _on_terminal_changed(self, index: int) -> None:
         terminal = TerminalKind(self._terminal_combo.itemData(index))
         if terminal == self._config.terminal:
             return
-        self._config.terminal = terminal
-        self._config_store.save(self._config)
+        self._config = self._config_store.update(
+            lambda config: config.model_copy(update={"terminal": terminal})
+        )
 
     def _set_mirror_busy(self, busy: bool) -> None:
         self._mirror_button.setEnabled(not busy)

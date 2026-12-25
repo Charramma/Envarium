@@ -8,7 +8,7 @@ import pytest
 from envarium.core.cancellation import CancelToken
 from envarium.core.errors import AppError, ErrorKind
 from envarium.core.models import Environment, EnvKind, ExportFormat, Package, TerminalKind
-from envarium.infrastructure.config_store import AppConfig, ConfigStore
+from envarium.infrastructure.config_store import AppConfig, ConfigStore, DerivedCache
 from envarium.services.environment_service import (
     CondaRequest,
     EnvironmentService,
@@ -123,7 +123,7 @@ def test_refresh_persists_snapshot(tmp_path: Path) -> None:
 def test_cached_returns_last_snapshot(tmp_path: Path) -> None:
     store = ConfigStore(tmp_path / "config.json")
     stub = make_environment(tmp_path / "env", EnvKind.VENV, "cached-env")
-    store.save(AppConfig(known_environments=[stub]))
+    store.save(AppConfig(cache=DerivedCache(environments={stub.key: stub})))
     service = EnvironmentService(StubProvider(), StubOperations(), store)
 
     assert [environment.name for environment in service.cached()] == ["cached-env"]
@@ -132,7 +132,7 @@ def test_cached_returns_last_snapshot(tmp_path: Path) -> None:
 def test_manual_environment_marks_missing_path_as_unavailable(tmp_path: Path) -> None:
     store = ConfigStore(tmp_path / "config.json")
     missing = make_environment(tmp_path / "gone", EnvKind.VENV, "gone")
-    store.save(AppConfig(manual_environments=[missing]))
+    store.save(AppConfig(manual_paths=[missing.path]))
     service = EnvironmentService(StubProvider(), StubOperations(), store)
 
     refreshed = service.refresh()
@@ -170,7 +170,7 @@ def test_add_manual_persists_and_validates(tmp_path: Path) -> None:
     added = service.add_manual(real.path)
 
     assert added.key == real.key
-    assert store.load().manual_environments[0].key == real.key
+    assert store.load().manual_paths == [real.path]
     with pytest.raises(AppError) as error:
         service.add_manual(tmp_path / "unknown")
     assert error.value.kind is ErrorKind.INVALID
@@ -180,7 +180,7 @@ def test_add_manual_persists_and_validates(tmp_path: Path) -> None:
 def test_add_manual_rejects_environment_already_known(tmp_path: Path) -> None:
     store = ConfigStore(tmp_path / "config.json")
     real = create_real_environment(tmp_path, EnvKind.VENV, "dev")
-    store.save(AppConfig(known_environments=[real]))
+    store.save(AppConfig(cache=DerivedCache(environments={real.key: real})))
     service = EnvironmentService(
         StubProvider(inspected={str(real.path): real}), StubOperations(), store
     )
@@ -203,7 +203,7 @@ def test_create_venv_remembers_environment(tmp_path: Path) -> None:
 
     assert operations.created_venv == (tmp_path / "python.exe", target, False)
     assert result.key == created.key
-    assert store.load().manual_environments[0].key == created.key
+    assert store.load().manual_paths == [created.path]
 
 
 def test_create_conda_validates_name(tmp_path: Path) -> None:
@@ -252,16 +252,131 @@ def test_measure_caches_metrics_until_environment_disappears(tmp_path: Path) -> 
     assert service.metrics(environment) is None
 
 
+def test_measure_persists_metrics_for_next_service_instance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    environment = create_real_environment(tmp_path, EnvKind.VENV, "dev")
+    service = EnvironmentService(StubProvider(), StubOperations(), store)
+
+    expected = service.measure([environment])[environment.key]
+
+    stored = store.load().cache.metrics[environment.key]
+    assert stored.metrics == expected
+
+    def fail_if_traversed(_path: Path) -> None:
+        raise AssertionError("签名有效时不应重新遍历环境目录")
+
+    monkeypatch.setattr(
+        "envarium.services.environment_service.directory_metrics", fail_if_traversed
+    )
+    restarted = EnvironmentService(StubProvider(), StubOperations(), store)
+
+    assert restarted.metrics(environment) == expected
+    assert restarted.measure([environment])[environment.key] == expected
+
+
+def test_measure_recomputes_metrics_when_signature_changes(tmp_path: Path) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    environment = create_real_environment(tmp_path, EnvKind.VENV, "dev")
+    service = EnvironmentService(StubProvider(), StubOperations(), store)
+    first = service.measure([environment])[environment.key]
+
+    site_packages = environment.path / "Lib" / "site-packages"
+    site_packages.mkdir(parents=True)
+    (site_packages / "added.bin").write_bytes(b"x" * 100)
+
+    restarted = EnvironmentService(StubProvider(), StubOperations(), store)
+    assert restarted.metrics(environment) is None
+    updated = restarted.measure([environment])[environment.key]
+
+    assert updated.size_bytes == first.size_bytes + 100
+    assert store.load().cache.metrics[environment.key].metrics == updated
+
+
+def test_refresh_persists_manual_path_and_single_environment_cache(
+    tmp_path: Path,
+) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    real = create_real_environment(tmp_path, EnvKind.VENV, "dev")
+    provider = StubProvider(
+        installations=[real], inspected={str(real.path): real}
+    )
+    service = EnvironmentService(provider, StubOperations(), store)
+
+    service.add_manual(real.path)
+
+    config = store.load()
+    assert config.manual_paths == [real.path]
+    assert list(config.cache.environments) == [real.key]
+    raw = store.path.read_text(encoding="utf-8")
+    assert "manual_environments" not in raw
+    assert "known_environments" not in raw
+
+
+def test_refresh_rebuilds_discarded_environment_cache(tmp_path: Path) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    real = create_real_environment(tmp_path, EnvKind.VENV, "dev")
+    service = EnvironmentService(
+        StubProvider(installations=[real]), StubOperations(), store
+    )
+    service.refresh()
+    store.update(
+        lambda config: config.model_copy(update={"cache": DerivedCache()})
+    )
+
+    restarted = EnvironmentService(
+        StubProvider(installations=[real]), StubOperations(), store
+    )
+    assert restarted.cached() == []
+    assert [environment.key for environment in restarted.refresh()] == [real.key]
+    assert real.key in store.load().cache.environments
+
+
+def test_refresh_prunes_metrics_for_removed_environments(tmp_path: Path) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    environment = create_real_environment(tmp_path, EnvKind.VENV, "dev")
+    service = EnvironmentService(
+        StubProvider(installations=[environment]), StubOperations(), store
+    )
+    service.refresh()
+    service.measure([environment])
+    assert environment.key in store.load().cache.metrics
+
+    restarted = EnvironmentService(StubProvider(), StubOperations(), store)
+    restarted.refresh()
+
+    assert store.load().cache.metrics == {}
+
+
+def test_remove_clears_persisted_metrics(tmp_path: Path) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    environment = create_real_environment(tmp_path, EnvKind.VENV, "dev")
+    service = EnvironmentService(StubProvider(), StubOperations(), store)
+    service.measure([environment])
+
+    service.remove(environment, CancelToken())
+
+    assert environment.key not in store.load().cache.metrics
+
+
 def test_forget_removes_invalid_record(tmp_path: Path) -> None:
     store = ConfigStore(tmp_path / "config.json")
     missing = make_environment(tmp_path / "gone", EnvKind.VENV, "gone")
-    store.save(AppConfig(manual_environments=[missing], known_environments=[missing]))
+    store.save(
+        AppConfig(
+            manual_paths=[missing.path],
+            cache=DerivedCache(environments={missing.key: missing}),
+        )
+    )
     service = EnvironmentService(StubProvider(), StubOperations(), store)
 
     remaining = service.forget(missing)
 
     assert remaining == []
-    assert store.load().manual_environments == []
+    config = store.load()
+    assert config.manual_paths == []
+    assert config.cache.environments == {}
 
 
 def test_export_requirements_lists_pinned_packages(tmp_path: Path) -> None:

@@ -17,6 +17,7 @@ from envarium.core.models import (
     EnvironmentMetrics,
     EnvKind,
     ExportFormat,
+    MetricsCacheEntry,
     PackageDiff,
     TerminalKind,
     normalize_path,
@@ -67,25 +68,46 @@ class EnvironmentService:
         self._provider = provider
         self._operations = operations
         self._config_store = config_store
-        self._metrics: dict[str, tuple[tuple[int, ...], EnvironmentMetrics]] = {}
+        self._metrics: dict[str, MetricsCacheEntry] = dict(config_store.load().cache.metrics)
 
     def cached(self) -> list[Environment]:
-        """上次刷新持久化的快照，用于秒开首屏。"""
-        return self._annotate(merge_environments([self._config_store.load().known_environments]))
+        """上次刷新持久化的环境快照，用于秒开首屏。"""
+        environments = list(self._config_store.load().cache.environments.values())
+        return self._annotate(merge_environments([environments]))
 
     def refresh(self) -> list[Environment]:
-        """全量重新发现环境并写回快照，阻塞调用，应由后台任务执行。"""
+        """全量重新发现环境并写回派生缓存，阻塞调用，应由后台任务执行。"""
         config = self._config_store.load()
+        manual_environments = [
+            self._refresh_manual(path, config.cache.environments)
+            for path in config.manual_paths
+        ]
         environments = self._annotate(
             merge_environments(
                 [
                     self._provider.discover_conda_environments(),
                     self._provider.discover_installations(),
-                    [self._refresh_manual(item) for item in config.manual_environments],
+                    manual_environments,
                 ]
             )
         )
-        self._config_store.save(config.model_copy(update={"known_environments": environments}))
+        known_keys = {environment.key for environment in environments}
+        self._metrics = {
+            key: entry for key, entry in self._metrics.items() if key in known_keys
+        }
+        environment_cache = {environment.key: environment for environment in environments}
+        self._config_store.update(
+            lambda current: current.model_copy(
+                update={
+                    "cache": current.cache.model_copy(
+                        update={
+                            "environments": environment_cache,
+                            "metrics": self._metrics,
+                        }
+                    )
+                }
+            )
+        )
         logger.info("环境刷新完成：%d 个", len(environments))
         return environments
 
@@ -114,9 +136,8 @@ class EnvironmentService:
         if environment is None:
             raise AppError(f"该目录不是可识别的 Python 环境：{path}", kind=ErrorKind.INVALID)
         config = self._config_store.load()
-        known = {
-            item.key for item in (*config.manual_environments, *config.known_environments)
-        }
+        known = {normalize_path(path) for path in config.manual_paths}
+        known.update(config.cache.environments)
         if environment.key in known:
             raise AppError(f"该环境已在环境库中：{environment.name}", kind=ErrorKind.INVALID)
         self._remember(environment)
@@ -134,7 +155,6 @@ class EnvironmentService:
             )
         self._operations.remove(environment, cancel)
         self._forget(environment)
-        self._metrics.pop(environment.key, None)
 
     def rename(
         self, environment: Environment, new_name: str, cancel: CancelToken
@@ -202,15 +222,15 @@ class EnvironmentService:
         cached = self._metrics.get(environment.key)
         if cached is None:
             return None
-        signature, metrics = cached
-        if signature != metrics_signature(environment.path):
+        if cached.signature != metrics_signature(environment.path):
             self._metrics.pop(environment.key, None)
             return None
-        return metrics
+        return cached.metrics
 
     def measure(self, environments: Iterable[Environment]) -> dict[str, EnvironmentMetrics]:
         """计算并缓存环境统计，阻塞调用，应由后台任务执行。"""
         measured: dict[str, EnvironmentMetrics] = {}
+        changed = False
         for environment in environments:
             metrics = self.metrics(environment)
             if metrics is None:
@@ -218,8 +238,21 @@ class EnvironmentService:
                     continue
                 signature = metrics_signature(environment.path)
                 metrics = directory_metrics(environment.path)
-                self._metrics[environment.key] = (signature, metrics)
+                self._metrics[environment.key] = MetricsCacheEntry(
+                    signature=signature, metrics=metrics
+                )
+                changed = True
             measured[environment.key] = metrics
+        if changed:
+            self._config_store.update(
+                lambda config: config.model_copy(
+                    update={
+                        "cache": config.cache.model_copy(
+                            update={"metrics": self._metrics}
+                        )
+                    }
+                )
+            )
         return measured
 
     def activation_command(self, environment: Environment, terminal: TerminalKind) -> str:
@@ -244,10 +277,24 @@ class EnvironmentService:
             for environment in environments
         ]
 
-    def _refresh_manual(self, environment: Environment) -> Environment:
-        if not environment.path.is_dir():
-            return environment
-        return self._provider.inspect(environment.path) or environment
+    def _refresh_manual(
+        self, path: Path, cached: dict[str, Environment]
+    ) -> Environment:
+        if path.is_dir():
+            inspected = self._provider.inspect(path)
+            if inspected is not None:
+                return inspected
+        previous = cached.get(normalize_path(path))
+        if previous is not None:
+            return previous
+        return Environment(
+            name=path.name or str(path),
+            path=path,
+            kind=EnvKind.VENV,
+            version="",
+            interpreter=path / "Scripts" / "python.exe",
+            available=False,
+        )
 
     def _remember_path(self, path: Path) -> None:
         environment = self._provider.inspect(path)
@@ -255,22 +302,43 @@ class EnvironmentService:
             self._remember(environment)
 
     def _remember(self, environment: Environment) -> None:
-        config = self._config_store.load()
-        manual = [item for item in config.manual_environments if item.key != environment.key]
-        manual.append(environment)
-        self._config_store.save(config.model_copy(update={"manual_environments": manual}))
+        self._config_store.update(
+            lambda config: config.model_copy(
+                update={
+                    "manual_paths": [
+                        item
+                        for item in config.manual_paths
+                        if normalize_path(item) != environment.key
+                    ]
+                    + [environment.path]
+                }
+            )
+        )
 
     def _forget(self, environment: Environment) -> None:
-        config = self._config_store.load()
-        self._config_store.save(
-            config.model_copy(
+        self._metrics.pop(environment.key, None)
+        self._config_store.update(
+            lambda config: config.model_copy(
                 update={
-                    "manual_environments": [
-                        item for item in config.manual_environments if item.key != environment.key
+                    "manual_paths": [
+                        item
+                        for item in config.manual_paths
+                        if normalize_path(item) != environment.key
                     ],
-                    "known_environments": [
-                        item for item in config.known_environments if item.key != environment.key
-                    ],
+                    "cache": config.cache.model_copy(
+                        update={
+                            "environments": {
+                                key: entry
+                                for key, entry in config.cache.environments.items()
+                                if key != environment.key
+                            },
+                            "metrics": {
+                                key: entry
+                                for key, entry in config.cache.metrics.items()
+                                if key != environment.key
+                            },
+                        }
+                    ),
                 }
             )
         )

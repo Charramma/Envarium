@@ -114,6 +114,15 @@ class EnvironmentMetrics(BaseModel):
     writable: bool
 
 
+class MetricsCacheEntry(BaseModel):
+    """环境统计的持久化缓存：内容校验签名与统计结果。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    signature: tuple[int, ...]
+    metrics: EnvironmentMetrics
+
+
 class PackageDiff(BaseModel):
     """同一包在两个环境中的版本差异。"""
 
