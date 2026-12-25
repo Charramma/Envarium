@@ -23,6 +23,7 @@ from envarium.platforms.windows.filesystem import (
     remove_tree,
 )
 from envarium.platforms.windows.operations import WindowsOperations
+from envarium.platforms.windows.provider import WindowsProvider
 
 
 def make_environment(tmp_path: Path, kind: EnvKind, name: str = "env") -> Environment:
@@ -52,11 +53,12 @@ def test_create_venv_invokes_module(tmp_path: Path, fake_runner) -> None:
     runner = fake_runner({(str(interpreter), "-m", "venv", str(target)): ""})
     operations = WindowsOperations(runner)
 
-    operations.create_venv(
+    result = operations.create_venv(
         interpreter, target, system_site_packages=False, cancel=CancelToken()
     )
 
     assert runner.calls == [(str(interpreter), "-m", "venv", str(target))]
+    assert result == target
 
 
 def test_create_venv_with_system_site_packages(tmp_path: Path, fake_runner) -> None:
@@ -89,15 +91,14 @@ def test_create_venv_rejects_non_empty_target(tmp_path: Path, fake_runner) -> No
 def test_create_conda_uses_name_and_version(tmp_path: Path, fake_runner) -> None:
     runner = fake_runner({})
     operations, conda = make_operations(tmp_path, runner)
-    runner.responses[
-        (str(conda), "create", "-y", "-n", "dev", "-c", "defaults", "python=3.12")
-    ] = ""
+    created = tmp_path / "miniconda3" / "envs" / "dev"
+    command = (str(conda), "create", "-y", "-n", "dev", "-c", "defaults", "python=3.12", "--json")
+    runner.responses[command] = json.dumps({"success": True, "prefix": str(created)})
 
-    operations.create_conda("dev", "3.12", CondaChannel.DEFAULTS, CancelToken())
+    result = operations.create_conda("dev", "3.12", CondaChannel.DEFAULTS, CancelToken())
 
-    assert runner.calls == [
-        (str(conda), "create", "-y", "-n", "dev", "-c", "defaults", "python=3.12")
-    ]
+    assert result == created
+    assert runner.calls == [command]
 
 
 def test_create_conda_installs_python_when_version_omitted(
@@ -105,29 +106,37 @@ def test_create_conda_installs_python_when_version_omitted(
 ) -> None:
     runner = fake_runner({})
     operations, conda = make_operations(tmp_path, runner)
-    runner.responses[
-        (str(conda), "create", "-y", "-n", "dev", "-c", "defaults", "python")
-    ] = ""
+    command = (str(conda), "create", "-y", "-n", "dev", "-c", "defaults", "python", "--json")
+    runner.responses[command] = json.dumps(
+        {"success": True, "prefix": str(tmp_path / "miniconda3" / "envs" / "dev")}
+    )
 
     operations.create_conda("dev", "", CondaChannel.DEFAULTS, CancelToken())
 
-    assert runner.calls == [
-        (str(conda), "create", "-y", "-n", "dev", "-c", "defaults", "python")
-    ]
+    assert runner.calls == [command]
 
 
 def test_create_conda_uses_selected_channel(tmp_path: Path, fake_runner) -> None:
     runner = fake_runner({})
     operations, conda = make_operations(tmp_path, runner)
-    runner.responses[
-        (str(conda), "create", "-y", "-n", "dev", "-c", "conda-forge", "python=3.12.4")
-    ] = ""
+    command = (
+        str(conda),
+        "create",
+        "-y",
+        "-n",
+        "dev",
+        "-c",
+        "conda-forge",
+        "python=3.12.4",
+        "--json",
+    )
+    runner.responses[command] = json.dumps(
+        {"success": True, "prefix": str(tmp_path / "miniconda3" / "envs" / "dev")}
+    )
 
     operations.create_conda("dev", "3.12.4", CondaChannel.CONDA_FORGE, CancelToken())
 
-    assert runner.calls == [
-        (str(conda), "create", "-y", "-n", "dev", "-c", "conda-forge", "python=3.12.4")
-    ]
+    assert runner.calls == [command]
 
 
 def test_list_conda_python_versions_reads_local_index_and_caches(
@@ -359,31 +368,48 @@ def test_remove_conda_invokes_cli_and_cleans_leftovers(tmp_path: Path, fake_runn
 def test_rename_venv_moves_directory(tmp_path: Path, fake_runner) -> None:
     environment = make_environment(tmp_path, EnvKind.VENV, name="old")
 
-    WindowsOperations(fake_runner({})).rename(environment, "new", CancelToken())
+    result = WindowsOperations(fake_runner({})).rename(environment, "new", CancelToken())
 
     assert not environment.path.exists()
-    assert (tmp_path / "new").is_dir()
+    assert result == tmp_path / "new"
+    assert result.is_dir()
+
+
+def test_rename_conda_parses_new_prefix(tmp_path: Path, fake_runner) -> None:
+    runner = fake_runner({})
+    operations, conda = make_operations(tmp_path, runner)
+    environment = make_environment(tmp_path / "miniconda3" / "envs", EnvKind.CONDA, "old")
+    destination = tmp_path / "miniconda3" / "envs" / "new"
+    command = (str(conda), "rename", "-p", str(environment.path), "new", "--json")
+    runner.responses[command] = json.dumps({"success": True, "dst_prefix": str(destination)})
+
+    result = operations.rename(environment, "new", CancelToken())
+
+    assert result == destination
+    assert runner.calls == [command]
 
 
 def test_clone_uses_conda_clone(tmp_path: Path, fake_runner) -> None:
     runner = fake_runner({})
     operations, conda = make_operations(tmp_path, runner)
     environment = make_environment(tmp_path, EnvKind.CONDA)
-    runner.responses[
-        (
-            str(conda),
-            "create",
-            "-y",
-            "--clone",
-            str(environment.path),
-            "-n",
-            "copy",
-        )
-    ] = ""
+    destination = tmp_path / "miniconda3" / "envs" / "copy"
+    command = (
+        str(conda),
+        "create",
+        "-y",
+        "--clone",
+        str(environment.path),
+        "-n",
+        "copy",
+        "--json",
+    )
+    runner.responses[command] = json.dumps({"success": True, "dst_prefix": str(destination)})
 
-    operations.clone(environment, "copy", CancelToken())
+    result = operations.clone(environment, "copy", CancelToken())
 
-    assert runner.calls[-1][3] == "--clone"
+    assert result == destination
+    assert runner.calls[-1] == command
 
 
 def test_activation_command_for_venv(tmp_path: Path, fake_runner) -> None:
@@ -452,3 +478,49 @@ def test_metrics_signature_changes_with_state_directory(tmp_path: Path) -> None:
     (environment / "Lib" / "site-packages").mkdir(parents=True)
 
     assert metrics_signature(environment) != before
+
+
+def test_windows_provider_delegates_metrics_port(tmp_path: Path, fake_runner) -> None:
+    (tmp_path / "payload.bin").write_bytes(b"x" * 10)
+    provider = WindowsProvider(fake_runner({}))
+
+    assert provider.metrics_signature(tmp_path) == metrics_signature(tmp_path)
+    assert provider.directory_metrics(tmp_path).size_bytes == 10
+
+
+def test_provider_inspect_conda_does_not_run_subprocess(
+    tmp_path: Path, fake_runner, monkeypatch
+) -> None:
+    root = tmp_path / "miniconda3"
+    base = root
+    (base / "conda-meta").mkdir(parents=True)
+    (base / "python.exe").write_bytes(b"")
+    (base / "conda-meta" / "python-3.12.4-h1234_0.json").write_text(
+        "{}", encoding="utf-8"
+    )
+    data = root / "envs" / "data"
+    (data / "conda-meta").mkdir(parents=True)
+    (data / "python.exe").write_bytes(b"")
+    (data / "conda-meta" / "python-3.11.9-h1234_0.json").write_text(
+        "{}", encoding="utf-8"
+    )
+    conda = root / "Scripts" / "conda.exe"
+    conda.parent.mkdir(parents=True)
+    conda.write_bytes(b"")
+    runner = fake_runner({})
+    monkeypatch.setattr(
+        "envarium.platforms.windows.provider.find_conda", lambda: conda
+    )
+    provider = WindowsProvider(runner)
+
+    inspected_base = provider.inspect(base)
+    inspected_data = provider.inspect(data)
+
+    assert inspected_base is not None
+    assert inspected_base.name == "base"
+    assert inspected_base.is_base is True
+    assert inspected_data is not None
+    assert inspected_data.name == "data"
+    assert inspected_data.is_base is False
+    assert inspected_data.version == "3.11.9"
+    assert runner.calls == []

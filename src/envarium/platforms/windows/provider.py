@@ -7,14 +7,15 @@ import logging
 import shutil
 from pathlib import Path
 
-from envarium.core.models import Environment, EnvKind, dedupe_environments
+from envarium.core.models import Environment, EnvironmentMetrics, EnvKind, dedupe_environments
 from envarium.infrastructure.subprocess_runner import SubprocessRunner
 from envarium.platforms.windows.conda_adapter import (
     build_environment,
+    conda_root,
     find_conda,
     list_conda_environments,
-    read_root_prefix,
 )
+from envarium.platforms.windows.filesystem import directory_metrics, metrics_signature
 from envarium.platforms.windows.installations import (
     discover_launcher_pythons,
     discover_registered_pythons,
@@ -51,9 +52,7 @@ class WindowsProvider:
 
         if (path / "conda-meta").is_dir():
             executable = find_conda()
-            root_prefix = (
-                read_root_prefix(self._runner, executable) if executable is not None else None
-            )
+            root_prefix = conda_root(executable) if executable is not None else None
             return build_environment(path, root_prefix)
 
         cfg_path = path / "pyvenv.cfg"
@@ -88,3 +87,9 @@ class WindowsProvider:
             logger.debug("读取 Python 版本失败：%s", result.stderr.strip())
             return ""
         return result.stdout.strip()
+
+    def metrics_signature(self, path: Path) -> tuple[int, ...]:
+        return metrics_signature(path)
+
+    def directory_metrics(self, path: Path) -> EnvironmentMetrics:
+        return directory_metrics(path)

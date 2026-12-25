@@ -22,7 +22,7 @@ from envarium.core.models import (
 )
 from envarium.core.ports import LineSink
 from envarium.infrastructure.subprocess_runner import CommandResult, SubprocessRunner
-from envarium.platforms.windows.conda_adapter import find_conda
+from envarium.platforms.windows.conda_adapter import conda_root, find_conda
 from envarium.platforms.windows.filesystem import remove_tree, rename_directory
 
 logger = logging.getLogger(__name__)
@@ -39,6 +39,21 @@ def _check(result: CommandResult) -> CommandResult:
     detail = (result.stderr or result.stdout).strip()
     message = f"命令返回码 {result.returncode}：{' '.join(result.command)}"
     raise AppError(message, detail=detail[-2000:])
+
+
+def _conda_prefix(result: CommandResult) -> Path:
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise AppError("无法解析 conda 输出中的环境路径。", detail=result.stdout[-2000:]) from error
+    raw = (
+        payload.get("dst_prefix") or payload.get("prefix")
+        if isinstance(payload, dict)
+        else None
+    )
+    if not raw:
+        raise AppError("conda 未返回新环境路径。", detail=result.stdout[-2000:])
+    return Path(str(raw))
 
 
 def _load_items(payload: str) -> list[dict[str, object]]:
@@ -83,7 +98,7 @@ class WindowsOperations:
         return executable
 
     def _conda_root(self) -> Path:
-        return self._conda().parent.parent
+        return conda_root(self._conda())
 
     def create_venv(
         self,
@@ -92,7 +107,7 @@ class WindowsOperations:
         *,
         system_site_packages: bool,
         cancel: CancelToken,
-    ) -> None:
+    ) -> Path:
         if target.exists():
             if not target.is_dir():
                 raise AppError(f"目标路径已存在同名文件：{target}", kind=ErrorKind.INVALID)
@@ -107,15 +122,27 @@ class WindowsOperations:
         command.append(target)
         _check(self._runner.run(command, timeout=_CREATE_TIMEOUT, cancel=cancel))
         logger.info("已创建 venv：%s", target)
+        return target
 
     def create_conda(
         self, name: str, python_version: str, channel: CondaChannel, cancel: CancelToken
-    ) -> None:
+    ) -> Path:
         # conda 不指定包会创建空环境（没有 python.exe），必须显式安装 python
         spec = f"python={python_version}" if python_version else "python"
-        command = [self._conda(), "create", "-y", "-n", name, "-c", channel, spec]
-        _check(self._runner.run(command, timeout=_CREATE_TIMEOUT, cancel=cancel))
+        command = [
+            self._conda(),
+            "create",
+            "-y",
+            "-n",
+            name,
+            "-c",
+            channel,
+            spec,
+            "--json",
+        ]
+        result = _check(self._runner.run(command, timeout=_CREATE_TIMEOUT, cancel=cancel))
         logger.info("已创建 conda 环境：%s", name)
+        return _conda_prefix(result)
 
     def list_conda_python_versions(self, channel: CondaChannel) -> list[str]:
         cached = self._python_versions.get(channel)
@@ -156,20 +183,29 @@ class WindowsOperations:
         cancel.raise_if_cancelled()
         remove_tree(environment.path)
 
-    def rename(self, environment: Environment, new_name: str, cancel: CancelToken) -> None:
+    def rename(self, environment: Environment, new_name: str, cancel: CancelToken) -> Path:
         if environment.kind is EnvKind.CONDA:
-            _check(
+            result = _check(
                 self._runner.run(
-                    [self._conda(), "rename", "-p", str(environment.path), new_name],
+                    [
+                        self._conda(),
+                        "rename",
+                        "-p",
+                        str(environment.path),
+                        new_name,
+                        "--json",
+                    ],
                     timeout=_CREATE_TIMEOUT,
                     cancel=cancel,
                 )
             )
-            return
-        rename_directory(environment.path, environment.path.with_name(new_name))
+            return _conda_prefix(result)
+        new_path = environment.path.with_name(new_name)
+        rename_directory(environment.path, new_path)
+        return new_path
 
-    def clone(self, environment: Environment, new_name: str, cancel: CancelToken) -> None:
-        _check(
+    def clone(self, environment: Environment, new_name: str, cancel: CancelToken) -> Path:
+        result = _check(
             self._runner.run(
                 [
                     self._conda(),
@@ -179,12 +215,14 @@ class WindowsOperations:
                     str(environment.path),
                     "-n",
                     new_name,
+                    "--json",
                 ],
                 timeout=_CREATE_TIMEOUT,
                 cancel=cancel,
             )
         )
         logger.info("已克隆环境：%s -> %s", environment.name, new_name)
+        return _conda_prefix(result)
 
     def list_packages(self, environment: Environment) -> list[Package]:
         if environment.kind is EnvKind.CONDA:

@@ -12,7 +12,12 @@ from pathlib import Path
 from platformdirs import user_config_dir
 from pydantic import BaseModel, ConfigDict, Field
 
-from envarium.core.models import Environment, MetricsCacheEntry, TerminalKind
+from envarium.core.models import (
+    Environment,
+    EnvironmentLibraryState,
+    MetricsCacheEntry,
+    TerminalKind,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +68,40 @@ class ConfigStore:
             updated = transform(self._load())
             self._save(updated)
             return updated
+
+    def load_environment_library(self) -> EnvironmentLibraryState:
+        with self._lock:
+            return self._library_state(self._load())
+
+    def update_environment_library(
+        self, transform: Callable[[EnvironmentLibraryState], EnvironmentLibraryState]
+    ) -> EnvironmentLibraryState:
+        """原子读改写环境库内容，保留主题等其它配置。"""
+        with self._lock:
+            config = self._load()
+            updated = transform(self._library_state(config))
+            self._save(
+                config.model_copy(
+                    update={
+                        "manual_paths": updated.manual_paths,
+                        "cache": config.cache.model_copy(
+                            update={
+                                "environments": updated.environments,
+                                "metrics": updated.metrics,
+                            }
+                        ),
+                    }
+                )
+            )
+            return updated
+
+    @staticmethod
+    def _library_state(config: AppConfig) -> EnvironmentLibraryState:
+        return EnvironmentLibraryState(
+            manual_paths=list(config.manual_paths),
+            environments=dict(config.cache.environments),
+            metrics=dict(config.cache.metrics),
+        )
 
     def _load(self) -> AppConfig:
         if not self._path.exists():

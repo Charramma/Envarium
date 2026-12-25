@@ -1,14 +1,26 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 
 from envarium.core.cancellation import CancelToken
 from envarium.core.errors import AppError, ErrorKind
-from envarium.core.models import Environment, EnvKind, ExportFormat, Package, TerminalKind
+from envarium.core.models import (
+    CondaChannel,
+    Environment,
+    EnvironmentLibraryState,
+    EnvironmentMetrics,
+    EnvKind,
+    ExportFormat,
+    Package,
+    TerminalKind,
+)
 from envarium.infrastructure.config_store import AppConfig, ConfigStore, DerivedCache
+from envarium.platforms.windows import filesystem
 from envarium.services.environment_service import (
     CondaRequest,
     EnvironmentService,
@@ -40,6 +52,26 @@ def create_real_environment(root: Path, kind: EnvKind, name: str) -> Environment
     return Environment(name=name, path=path, kind=kind, version="3.12.0", interpreter=interpreter)
 
 
+class MemoryLibraryStore:
+    def __init__(self) -> None:
+        self.state = EnvironmentLibraryState()
+
+    def load_environment_library(self) -> EnvironmentLibraryState:
+        return self.state
+
+    def update_environment_library(
+        self, transform: Callable[[EnvironmentLibraryState], EnvironmentLibraryState]
+    ) -> EnvironmentLibraryState:
+        self.state = transform(
+            EnvironmentLibraryState(
+                manual_paths=list(self.state.manual_paths),
+                environments=dict(self.state.environments),
+                metrics=dict(self.state.metrics),
+            )
+        )
+        return self.state
+
+
 class StubProvider:
     def __init__(
         self,
@@ -60,20 +92,65 @@ class StubProvider:
     def inspect(self, path: Path) -> Environment | None:
         return self._inspected.get(str(path))
 
+    def metrics_signature(self, path: Path) -> tuple[int, ...]:
+        return filesystem.metrics_signature(path)
+
+    def directory_metrics(self, path: Path) -> EnvironmentMetrics:
+        return filesystem.directory_metrics(path)
+
+
+class NoDiscoveryProvider(StubProvider):
+    def discover_installations(self) -> list[Environment]:
+        raise AssertionError("管理操作后不应全量发现系统安装")
+
+    def discover_conda_environments(self) -> list[Environment]:
+        raise AssertionError("管理操作后不应全量发现 conda 环境")
+
 
 class StubOperations:
-    def __init__(self, packages: dict[str, list[Package]] | None = None) -> None:
+    def __init__(
+        self,
+        packages: dict[str, list[Package]] | None = None,
+        *,
+        conda_path: Path | None = None,
+        renamed_path: Path | None = None,
+        cloned_path: Path | None = None,
+    ) -> None:
         self.created_venv: tuple[Path, Path, bool] | None = None
+        self.created_conda: tuple[str, str, CondaChannel] | None = None
+        self.renamed: tuple[Environment, str] | None = None
+        self.cloned: tuple[Environment, str] | None = None
         self.removed: Environment | None = None
         self._packages = packages or {}
+        self._conda_path = conda_path
+        self._renamed_path = renamed_path
+        self._cloned_path = cloned_path
 
     def create_venv(
         self, interpreter: Path, target: Path, *, system_site_packages: bool, cancel: CancelToken
-    ) -> None:
+    ) -> Path:
         self.created_venv = (interpreter, target, system_site_packages)
+        return target
+
+    def create_conda(
+        self, name: str, python_version: str, channel: CondaChannel, cancel: CancelToken
+    ) -> Path:
+        self.created_conda = (name, python_version, channel)
+        assert self._conda_path is not None
+        return self._conda_path
 
     def remove(self, environment: Environment, cancel: CancelToken) -> None:
         self.removed = environment
+
+    def rename(self, environment: Environment, new_name: str, cancel: CancelToken) -> Path:
+        self.renamed = (environment, new_name)
+        assert self._renamed_path is not None
+        return self._renamed_path
+
+    def clone(self, environment: Environment, new_name: str, cancel: CancelToken) -> Path:
+        self.cloned = (environment, new_name)
+        assert self._cloned_path is not None
+        return self._cloned_path
 
     def list_packages(self, environment: Environment) -> list[Package]:
         return self._packages.get(environment.key, [])
@@ -164,13 +241,15 @@ def test_refresh_marks_environment_whose_interpreter_is_on_path(
 def test_add_manual_persists_and_validates(tmp_path: Path) -> None:
     store = ConfigStore(tmp_path / "config.json")
     real = create_real_environment(tmp_path, EnvKind.VENV, "dev")
-    provider = StubProvider(inspected={str(real.path): real})
+    provider = NoDiscoveryProvider(inspected={str(real.path): real})
     service = EnvironmentService(provider, StubOperations(), store)
 
     added = service.add_manual(real.path)
 
     assert added.key == real.key
-    assert store.load().manual_paths == [real.path]
+    config = store.load()
+    assert config.manual_paths == [real.path]
+    assert real.key in config.cache.environments
     with pytest.raises(AppError) as error:
         service.add_manual(tmp_path / "unknown")
     assert error.value.kind is ErrorKind.INVALID
@@ -195,7 +274,7 @@ def test_create_venv_remembers_environment(tmp_path: Path) -> None:
     store = ConfigStore(tmp_path / "config.json")
     target = tmp_path / "venvs" / "dev"
     created = create_real_environment(tmp_path / "venvs", EnvKind.VENV, "dev")
-    provider = StubProvider(inspected={str(target): created})
+    provider = NoDiscoveryProvider(inspected={str(target): created})
     operations = StubOperations()
     service = EnvironmentService(provider, operations, store)
 
@@ -203,7 +282,28 @@ def test_create_venv_remembers_environment(tmp_path: Path) -> None:
 
     assert operations.created_venv == (tmp_path / "python.exe", target, False)
     assert result.key == created.key
-    assert store.load().manual_paths == [created.path]
+    config = store.load()
+    assert config.manual_paths == [created.path]
+    assert created.key in config.cache.environments
+
+
+def test_create_conda_backfills_cache_without_refresh(tmp_path: Path) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    target = tmp_path / "miniconda3" / "envs" / "dev"
+    created = create_real_environment(target.parent, EnvKind.CONDA, "dev")
+    provider = NoDiscoveryProvider(inspected={str(target): created})
+    operations = StubOperations(conda_path=target)
+    service = EnvironmentService(provider, operations, store)
+
+    result = service.create(
+        CondaRequest("dev", "3.12", CondaChannel.DEFAULTS), CancelToken()
+    )
+
+    assert operations.created_conda == ("dev", "3.12", CondaChannel.DEFAULTS)
+    assert result.key == created.key
+    config = store.load()
+    assert config.manual_paths == []
+    assert created.key in config.cache.environments
 
 
 def test_create_conda_validates_name(tmp_path: Path) -> None:
@@ -214,6 +314,71 @@ def test_create_conda_validates_name(tmp_path: Path) -> None:
         service.create(CondaRequest("bad/name", "3.12"), CancelToken())
 
     assert error.value.kind is ErrorKind.INVALID
+
+
+def test_rename_venv_backfills_cache_without_refresh(tmp_path: Path) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    old = create_real_environment(tmp_path, EnvKind.VENV, "old")
+    new = create_real_environment(tmp_path, EnvKind.VENV, "new")
+    store.save(
+        AppConfig(
+            manual_paths=[old.path],
+            cache=DerivedCache(environments={old.key: old}),
+        )
+    )
+    provider = NoDiscoveryProvider(inspected={str(new.path): new})
+    operations = StubOperations(renamed_path=new.path)
+    service = EnvironmentService(provider, operations, store)
+
+    result = service.rename(old, "new", CancelToken())
+
+    assert operations.renamed == (old, "new")
+    assert result.key == new.key
+    config = store.load()
+    assert config.manual_paths == [new.path]
+    assert old.key not in config.cache.environments
+    assert new.key in config.cache.environments
+
+
+def test_rename_conda_backfills_cache_without_refresh(tmp_path: Path) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    old = create_real_environment(tmp_path, EnvKind.CONDA, "old")
+    new = create_real_environment(tmp_path, EnvKind.CONDA, "new")
+    store.save(
+        AppConfig(
+            manual_paths=[old.path],
+            cache=DerivedCache(environments={old.key: old}),
+        )
+    )
+    provider = NoDiscoveryProvider(inspected={str(new.path): new})
+    operations = StubOperations(renamed_path=new.path)
+    service = EnvironmentService(provider, operations, store)
+
+    result = service.rename(old, "new", CancelToken())
+
+    assert result.key == new.key
+    config = store.load()
+    assert config.manual_paths == []
+    assert old.key not in config.cache.environments
+    assert new.key in config.cache.environments
+
+
+def test_clone_conda_backfills_cache_without_refresh(tmp_path: Path) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    source = create_real_environment(tmp_path, EnvKind.CONDA, "source")
+    cloned = create_real_environment(tmp_path, EnvKind.CONDA, "copy")
+    store.save(AppConfig(cache=DerivedCache(environments={source.key: source})))
+    provider = NoDiscoveryProvider(inspected={str(cloned.path): cloned})
+    operations = StubOperations(cloned_path=cloned.path)
+    service = EnvironmentService(provider, operations, store)
+
+    result = service.clone(source, "copy", CancelToken())
+
+    assert operations.cloned == (source, "copy")
+    assert result.key == cloned.key
+    config = store.load()
+    assert source.key in config.cache.environments
+    assert cloned.key in config.cache.environments
 
 
 def test_activation_command_delegates_to_operations(tmp_path: Path) -> None:
@@ -252,9 +417,7 @@ def test_measure_caches_metrics_until_environment_disappears(tmp_path: Path) -> 
     assert service.metrics(environment) is None
 
 
-def test_measure_persists_metrics_for_next_service_instance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_measure_persists_metrics_for_next_service_instance(tmp_path: Path) -> None:
     store = ConfigStore(tmp_path / "config.json")
     environment = create_real_environment(tmp_path, EnvKind.VENV, "dev")
     service = EnvironmentService(StubProvider(), StubOperations(), store)
@@ -264,16 +427,64 @@ def test_measure_persists_metrics_for_next_service_instance(
     stored = store.load().cache.metrics[environment.key]
     assert stored.metrics == expected
 
-    def fail_if_traversed(_path: Path) -> None:
-        raise AssertionError("签名有效时不应重新遍历环境目录")
+    class FailOnTraversalProvider(StubProvider):
+        def directory_metrics(self, path: Path) -> EnvironmentMetrics:
+            raise AssertionError("签名有效时不应重新遍历环境目录")
 
-    monkeypatch.setattr(
-        "envarium.services.environment_service.directory_metrics", fail_if_traversed
+    restarted = EnvironmentService(
+        FailOnTraversalProvider(), StubOperations(), store
     )
-    restarted = EnvironmentService(StubProvider(), StubOperations(), store)
 
     assert restarted.metrics(environment) == expected
     assert restarted.measure([environment])[environment.key] == expected
+
+
+def test_measure_uses_provider_metrics_port(tmp_path: Path) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    environment = create_real_environment(tmp_path, EnvKind.VENV, "dev")
+
+    class RecordingProvider(StubProvider):
+        measure_calls = 0
+
+        def metrics_signature(self, path: Path) -> tuple[int, ...]:
+            return (7, 8, 9)
+
+        def directory_metrics(self, path: Path) -> EnvironmentMetrics:
+            self.measure_calls += 1
+            return EnvironmentMetrics(
+                size_bytes=123,
+                modified_at=datetime(2026, 1, 2, 3, 4, 5),
+                writable=False,
+            )
+
+    provider = RecordingProvider()
+    service = EnvironmentService(provider, StubOperations(), store)
+
+    measured = service.measure([environment])
+
+    assert measured[environment.key].size_bytes == 123
+    assert provider.measure_calls == 1
+    assert store.load().cache.metrics[environment.key].signature == (7, 8, 9)
+
+
+def test_service_depends_only_on_library_store_port(tmp_path: Path) -> None:
+    real = create_real_environment(tmp_path, EnvKind.VENV, "dev")
+    store = MemoryLibraryStore()
+    service = EnvironmentService(
+        StubProvider(inspected={str(real.path): real}), StubOperations(), store
+    )
+
+    added = service.add_manual(real.path)
+    assert added.key == real.key
+    assert store.state.manual_paths == [real.path]
+
+    measured = service.measure([real])
+    assert store.state.metrics[real.key].metrics == measured[real.key]
+
+    assert service.forget(real) == []
+    assert store.state.manual_paths == []
+    assert store.state.environments == {}
+    assert store.state.metrics == {}
 
 
 def test_measure_recomputes_metrics_when_signature_changes(tmp_path: Path) -> None:
@@ -369,7 +580,7 @@ def test_forget_removes_invalid_record(tmp_path: Path) -> None:
             cache=DerivedCache(environments={missing.key: missing}),
         )
     )
-    service = EnvironmentService(StubProvider(), StubOperations(), store)
+    service = EnvironmentService(NoDiscoveryProvider(), StubOperations(), store)
 
     remaining = service.forget(missing)
 

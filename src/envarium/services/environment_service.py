@@ -14,6 +14,7 @@ from envarium.core.errors import AppError, ErrorKind, classify_os_error
 from envarium.core.models import (
     CondaChannel,
     Environment,
+    EnvironmentLibraryState,
     EnvironmentMetrics,
     EnvKind,
     ExportFormat,
@@ -22,9 +23,7 @@ from envarium.core.models import (
     TerminalKind,
     normalize_path,
 )
-from envarium.core.ports import EnvironmentOperator, PlatformProvider
-from envarium.infrastructure.config_store import ConfigStore
-from envarium.platforms.windows.filesystem import directory_metrics, metrics_signature
+from envarium.core.ports import EnvironmentLibraryStore, EnvironmentOperator, PlatformProvider
 from envarium.services.export import render_export
 
 logger = logging.getLogger(__name__)
@@ -63,24 +62,26 @@ class EnvironmentService:
         self,
         provider: PlatformProvider,
         operations: EnvironmentOperator,
-        config_store: ConfigStore,
+        store: EnvironmentLibraryStore,
     ) -> None:
         self._provider = provider
         self._operations = operations
-        self._config_store = config_store
-        self._metrics: dict[str, MetricsCacheEntry] = dict(config_store.load().cache.metrics)
+        self._store = store
+        self._metrics: dict[str, MetricsCacheEntry] = dict(
+            store.load_environment_library().metrics
+        )
 
     def cached(self) -> list[Environment]:
         """上次刷新持久化的环境快照，用于秒开首屏。"""
-        environments = list(self._config_store.load().cache.environments.values())
+        environments = list(self._store.load_environment_library().environments.values())
         return self._annotate(merge_environments([environments]))
 
     def refresh(self) -> list[Environment]:
         """全量重新发现环境并写回派生缓存，阻塞调用，应由后台任务执行。"""
-        config = self._config_store.load()
+        state = self._store.load_environment_library()
         manual_environments = [
-            self._refresh_manual(path, config.cache.environments)
-            for path in config.manual_paths
+            self._refresh_manual(path, state.environments)
+            for path in state.manual_paths
         ]
         environments = self._annotate(
             merge_environments(
@@ -96,15 +97,11 @@ class EnvironmentService:
             key: entry for key, entry in self._metrics.items() if key in known_keys
         }
         environment_cache = {environment.key: environment for environment in environments}
-        self._config_store.update(
+        self._store.update_environment_library(
             lambda current: current.model_copy(
                 update={
-                    "cache": current.cache.model_copy(
-                        update={
-                            "environments": environment_cache,
-                            "metrics": self._metrics,
-                        }
-                    )
+                    "environments": environment_cache,
+                    "metrics": self._metrics,
                 }
             )
         )
@@ -114,17 +111,16 @@ class EnvironmentService:
     def create(self, request: VenvRequest | CondaRequest, cancel: CancelToken) -> Environment:
         """创建环境并立即纳入环境库。"""
         if isinstance(request, VenvRequest):
-            self._operations.create_venv(
+            target = self._operations.create_venv(
                 request.interpreter,
                 request.target,
                 system_site_packages=request.system_site_packages,
                 cancel=cancel,
             )
-            self._remember_path(request.target)
-            return self._require(self.refresh(), key=normalize_path(request.target))
+            return self._backfill(self._recheck(target), remember=True)
         name = self._validate_name(request.name)
-        self._operations.create_conda(name, request.python_version, request.channel, cancel)
-        return self._require(self.refresh(), name=name)
+        path = self._operations.create_conda(name, request.python_version, request.channel, cancel)
+        return self._backfill(self._recheck(path))
 
     def conda_python_versions(self, channel: CondaChannel) -> list[str]:
         """列出频道当前可安装的 Python 版本，阻塞调用，应由后台任务执行。"""
@@ -135,18 +131,17 @@ class EnvironmentService:
         environment = self._provider.inspect(path)
         if environment is None:
             raise AppError(f"该目录不是可识别的 Python 环境：{path}", kind=ErrorKind.INVALID)
-        config = self._config_store.load()
-        known = {normalize_path(path) for path in config.manual_paths}
-        known.update(config.cache.environments)
+        state = self._store.load_environment_library()
+        known = {normalize_path(path) for path in state.manual_paths}
+        known.update(state.environments)
         if environment.key in known:
             raise AppError(f"该环境已在环境库中：{environment.name}", kind=ErrorKind.INVALID)
-        self._remember(environment)
-        return self._require(self.refresh(), key=environment.key)
+        return self._backfill(environment, remember=True)
 
     def forget(self, environment: Environment) -> list[Environment]:
         """从环境库移除记录（用于清理已失效的路径）。"""
         self._forget(environment)
-        return self.refresh()
+        return self.cached()
 
     def remove(self, environment: Environment, cancel: CancelToken) -> None:
         if not environment.removable:
@@ -162,20 +157,18 @@ class EnvironmentService:
         if not environment.renamable:
             raise AppError("该环境不支持重命名。", kind=ErrorKind.INVALID)
         name = self._validate_name(new_name)
-        new_path = environment.path.with_name(name)
-        self._operations.rename(environment, name, cancel)
+        new_path = self._operations.rename(environment, name, cancel)
         self._forget(environment)
-        if environment.kind is EnvKind.VENV:
-            self._remember_path(new_path)
-            return self._require(self.refresh(), key=normalize_path(new_path))
-        return self._require(self.refresh(), name=name)
+        return self._backfill(
+            self._recheck(new_path), remember=environment.kind is EnvKind.VENV
+        )
 
     def clone(self, environment: Environment, new_name: str, cancel: CancelToken) -> Environment:
         if not environment.cloneable:
             raise AppError("仅 conda 环境支持克隆。", kind=ErrorKind.INVALID)
         name = self._validate_name(new_name)
-        self._operations.clone(environment, name, cancel)
-        return self._require(self.refresh(), name=name)
+        new_path = self._operations.clone(environment, name, cancel)
+        return self._backfill(self._recheck(new_path))
 
     def export(
         self, environment: Environment, target: Path, export_format: ExportFormat
@@ -222,7 +215,7 @@ class EnvironmentService:
         cached = self._metrics.get(environment.key)
         if cached is None:
             return None
-        if cached.signature != metrics_signature(environment.path):
+        if cached.signature != self._provider.metrics_signature(environment.path):
             self._metrics.pop(environment.key, None)
             return None
         return cached.metrics
@@ -236,22 +229,16 @@ class EnvironmentService:
             if metrics is None:
                 if not environment.available or not environment.path.is_dir():
                     continue
-                signature = metrics_signature(environment.path)
-                metrics = directory_metrics(environment.path)
+                signature = self._provider.metrics_signature(environment.path)
+                metrics = self._provider.directory_metrics(environment.path)
                 self._metrics[environment.key] = MetricsCacheEntry(
                     signature=signature, metrics=metrics
                 )
                 changed = True
             measured[environment.key] = metrics
         if changed:
-            self._config_store.update(
-                lambda config: config.model_copy(
-                    update={
-                        "cache": config.cache.model_copy(
-                            update={"metrics": self._metrics}
-                        )
-                    }
-                )
+            self._store.update_environment_library(
+                lambda state: state.model_copy(update={"metrics": self._metrics})
             )
         return measured
 
@@ -296,49 +283,66 @@ class EnvironmentService:
             available=False,
         )
 
-    def _remember_path(self, path: Path) -> None:
+    def _recheck(self, path: Path) -> Environment:
         environment = self._provider.inspect(path)
-        if environment is not None:
-            self._remember(environment)
+        if environment is None:
+            raise AppError("操作已完成，但复检环境失败，请点击「刷新」后重试。")
+        return environment
 
-    def _remember(self, environment: Environment) -> None:
-        self._config_store.update(
-            lambda config: config.model_copy(
+    def _backfill(self, environment: Environment, *, remember: bool = False) -> Environment:
+        annotated = self._annotate([environment])[0]
+        self._metrics.pop(annotated.key, None)
+
+        def update(state: EnvironmentLibraryState) -> EnvironmentLibraryState:
+            manual_paths = state.manual_paths
+            if remember:
+                manual_paths = [
+                    item
+                    for item in state.manual_paths
+                    if normalize_path(item) != annotated.key
+                ] + [annotated.path]
+            return state.model_copy(
                 update={
-                    "manual_paths": [
-                        item
-                        for item in config.manual_paths
-                        if normalize_path(item) != environment.key
-                    ]
-                    + [environment.path]
+                    "manual_paths": manual_paths,
+                    "environments": {
+                        **{
+                            key: entry
+                            for key, entry in state.environments.items()
+                            if key != annotated.key
+                        },
+                        annotated.key: annotated,
+                    },
+                    "metrics": {
+                        key: entry
+                        for key, entry in state.metrics.items()
+                        if key != annotated.key
+                    },
                 }
             )
-        )
+
+        self._store.update_environment_library(update)
+        return annotated
 
     def _forget(self, environment: Environment) -> None:
         self._metrics.pop(environment.key, None)
-        self._config_store.update(
-            lambda config: config.model_copy(
+        self._store.update_environment_library(
+            lambda state: state.model_copy(
                 update={
                     "manual_paths": [
                         item
-                        for item in config.manual_paths
+                        for item in state.manual_paths
                         if normalize_path(item) != environment.key
                     ],
-                    "cache": config.cache.model_copy(
-                        update={
-                            "environments": {
-                                key: entry
-                                for key, entry in config.cache.environments.items()
-                                if key != environment.key
-                            },
-                            "metrics": {
-                                key: entry
-                                for key, entry in config.cache.metrics.items()
-                                if key != environment.key
-                            },
-                        }
-                    ),
+                    "environments": {
+                        key: entry
+                        for key, entry in state.environments.items()
+                        if key != environment.key
+                    },
+                    "metrics": {
+                        key: entry
+                        for key, entry in state.metrics.items()
+                        if key != environment.key
+                    },
                 }
             )
         )
@@ -349,17 +353,3 @@ class EnvironmentService:
         if not name or Path(name).name != name:
             raise AppError("名称不能为空，且不能包含路径分隔符。", kind=ErrorKind.INVALID)
         return name
-
-    @staticmethod
-    def _require(
-        environments: Sequence[Environment],
-        *,
-        key: str | None = None,
-        name: str | None = None,
-    ) -> Environment:
-        for environment in environments:
-            if (key is not None and environment.key == key) or (
-                name is not None and environment.name == name
-            ):
-                return environment
-        raise AppError("操作已完成，但重新扫描时未发现该环境，请点击「刷新」后重试。")

@@ -6,6 +6,7 @@ from pathlib import Path
 
 from envarium.core.models import (
     Environment,
+    EnvironmentLibraryState,
     EnvironmentMetrics,
     EnvKind,
     MetricsCacheEntry,
@@ -75,6 +76,31 @@ def test_update_preserves_metrics_and_other_fields(tmp_path: Path) -> None:
     assert loaded.terminal is TerminalKind.CMD
     assert loaded.cache.metrics == {"env": entry}
     assert loaded.cache.metrics["env"].signature == (1, 2, 3)
+
+
+def test_environment_library_store_roundtrip_preserves_settings(tmp_path: Path) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    store.save(AppConfig(theme=Theme.DARK, terminal=TerminalKind.CMD))
+    environment = Environment(
+        name="dev",
+        path=tmp_path / "dev",
+        kind=EnvKind.VENV,
+        version="3.13.5",
+        interpreter=tmp_path / "dev" / "Scripts" / "python.exe",
+    )
+    state = EnvironmentLibraryState(
+        manual_paths=[environment.path],
+        environments={environment.key: environment},
+    )
+
+    updated = store.update_environment_library(lambda current: state)
+
+    assert updated == state
+    loaded = store.load_environment_library()
+    assert loaded == state
+    config = store.load()
+    assert config.theme is Theme.DARK
+    assert config.terminal is TerminalKind.CMD
 
 
 def test_legacy_environment_snapshots_are_ignored(tmp_path: Path) -> None:

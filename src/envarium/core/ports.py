@@ -12,6 +12,8 @@ from envarium.core.models import (
     CondaChannel,
     CondaRuntime,
     Environment,
+    EnvironmentLibraryState,
+    EnvironmentMetrics,
     Package,
     PackageSource,
     PythonToolchain,
@@ -23,7 +25,7 @@ LineSink = Callable[[str], None]
 
 
 class PlatformProvider(Protocol):
-    """发现本机上的 Python 环境，并解释单个环境目录。"""
+    """发现并解释本机上的 Python 环境，统计环境目录占用。"""
 
     def discover_installations(self) -> list[Environment]:
         """枚举系统安装的 Python 解释器（含 conda 发行版）。"""
@@ -37,6 +39,24 @@ class PlatformProvider(Protocol):
         """把用户指定的目录识别为环境；无法识别时返回 None。"""
         ...
 
+    def metrics_signature(self, path: Path) -> tuple[int, ...]:
+        """统计缓存的轻量校验值。"""
+        ...
+
+    def directory_metrics(self, path: Path) -> EnvironmentMetrics:
+        """遍历环境目录并返回占用统计。"""
+        ...
+
+
+class EnvironmentLibraryStore(Protocol):
+    """持久化环境库的手动路径与派生缓存。"""
+
+    def load_environment_library(self) -> EnvironmentLibraryState: ...
+
+    def update_environment_library(
+        self, transform: Callable[[EnvironmentLibraryState], EnvironmentLibraryState]
+    ) -> EnvironmentLibraryState: ...
+
 
 class EnvironmentOperator(Protocol):
     """对环境执行创建、变更与外部程序唤起。"""
@@ -48,19 +68,19 @@ class EnvironmentOperator(Protocol):
         *,
         system_site_packages: bool,
         cancel: CancelToken,
-    ) -> None: ...
+    ) -> Path: ...
 
     def create_conda(
         self, name: str, python_version: str, channel: CondaChannel, cancel: CancelToken
-    ) -> None: ...
+    ) -> Path: ...
 
     def list_conda_python_versions(self, channel: CondaChannel) -> list[str]: ...
 
     def remove(self, environment: Environment, cancel: CancelToken) -> None: ...
 
-    def rename(self, environment: Environment, new_name: str, cancel: CancelToken) -> None: ...
+    def rename(self, environment: Environment, new_name: str, cancel: CancelToken) -> Path: ...
 
-    def clone(self, environment: Environment, new_name: str, cancel: CancelToken) -> None: ...
+    def clone(self, environment: Environment, new_name: str, cancel: CancelToken) -> Path: ...
 
     def list_packages(self, environment: Environment) -> list[Package]: ...
 

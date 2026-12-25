@@ -74,7 +74,7 @@ class EnvironmentsPage(QWidget):
         self._controller = EnvironmentActions(
             service, runner, config, self, lambda: self._environments
         )
-        self._controller.changed.connect(self.refresh)
+        self._controller.changed.connect(self._reload_cached)
         self._controller.manage_packages_requested.connect(
             self.manage_packages_requested.emit
         )
@@ -321,6 +321,10 @@ class EnvironmentsPage(QWidget):
         self._refreshing = False
         self._refresh_button.setEnabled(True)
         self._set_status(f"扫描失败：{error}", error=True)
+
+    def _reload_cached(self) -> None:
+        self.show_environments(self._service.cached())
+        self._measure_all()
 
     def _measure_all(self) -> None:
         if not self._environments:

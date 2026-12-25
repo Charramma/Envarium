@@ -17,20 +17,24 @@ def log_directory() -> Path:
     return Path(user_log_dir("Envarium", appauthor=False, ensure_exists=True))
 
 
+def log_file_path() -> Path:
+    """滚动主日志文件路径。"""
+    return log_directory() / "envarium.log"
+
+
 def configure_logging(level: int = logging.INFO) -> None:
-    """配置根日志器：滚动文件 + 标准错误。"""
-    log_file = log_directory() / "envarium.log"
+    """配置根日志器：滚动文件 +（有控制台时）标准错误。"""
     formatter = logging.Formatter(_LOG_FORMAT)
 
     file_handler = RotatingFileHandler(
-        log_file, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8"
+        log_file_path(), maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8"
     )
     file_handler.setFormatter(formatter)
-
-    console_handler = logging.StreamHandler(sys.stderr)
-    console_handler.setFormatter(formatter)
 
     root = logging.getLogger()
     root.setLevel(level)
     root.addHandler(file_handler)
-    root.addHandler(console_handler)
+    if sys.stderr is not None:
+        console_handler = logging.StreamHandler(sys.stderr)
+        console_handler.setFormatter(formatter)
+        root.addHandler(console_handler)

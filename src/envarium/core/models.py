@@ -8,7 +8,7 @@ from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class EnvKind(StrEnum):
@@ -121,6 +121,14 @@ class MetricsCacheEntry(BaseModel):
 
     signature: tuple[int, ...]
     metrics: EnvironmentMetrics
+
+
+class EnvironmentLibraryState(BaseModel):
+    """环境库持久化状态：手动路径与可丢弃的派生缓存。"""
+
+    manual_paths: list[Path] = Field(default_factory=list)
+    environments: dict[str, Environment] = Field(default_factory=dict)
+    metrics: dict[str, MetricsCacheEntry] = Field(default_factory=dict)
 
 
 class PackageDiff(BaseModel):

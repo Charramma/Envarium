@@ -45,6 +45,11 @@ def find_conda() -> Path | None:
     return None
 
 
+def conda_root(executable: Path) -> Path:
+    """conda 安装根目录；可执行文件位于 <root>/Scripts/conda.exe。"""
+    return executable.parent.parent
+
+
 def read_conda_python_version(env_path: Path) -> str:
     """从 conda-meta 文件名读取 Python 版本，避免额外的 conda 子进程调用。"""
     meta_dir = env_path / "conda-meta"
