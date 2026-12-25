@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from envarium.core.models import Environment, OverviewData, PythonToolchain
+from envarium.core.models import CondaRuntime, Environment, OverviewData, PythonToolchain
 from envarium.services.overview_service import OverviewService
 from envarium.ui.tasks import BackgroundRunner
 
@@ -205,9 +205,18 @@ class OverviewPage(QWidget):
                 self._hint("未检测到 conda（Anaconda / Miniconda）。")
             )
             return
-        self._conda_body.addWidget(
-            self._text(f"conda {data.conda.version or '版本未知'}")
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        row.addWidget(self._text(f"conda {data.conda.version or '版本未知'}"))
+        row.addStretch(1)
+        button = QPushButton("升级 conda")
+        button.clicked.connect(
+            lambda _checked=False, target=button, runtime=data.conda: self._upgrade_conda(
+                runtime, target
+            )
         )
+        row.addWidget(button)
+        self._conda_body.addLayout(row)
         self._conda_body.addWidget(self._hint(str(data.conda.executable)))
 
     def _render_venvs(self, environments: Sequence[Environment]) -> None:
@@ -262,6 +271,25 @@ class OverviewPage(QWidget):
         button.setEnabled(True)
         self._status.setText("pip 升级失败")
         QMessageBox.critical(self, "升级 pip 失败", str(error))
+
+    def _upgrade_conda(self, runtime: CondaRuntime, button: QPushButton) -> None:
+        button.setEnabled(False)
+        self._status.setText("正在升级 conda…")
+        self._runner.submit_stream(
+            lambda log: self._service.upgrade_conda(runtime.executable, log),
+            on_line=lambda _line: None,
+            on_done=lambda _result: self._conda_upgraded(),
+            on_error=lambda error: self._conda_failed(button, error),
+        )
+
+    def _conda_upgraded(self) -> None:
+        self._status.setText("conda 已升级")
+        self._probe()
+
+    def _conda_failed(self, button: QPushButton, error: Exception) -> None:
+        button.setEnabled(True)
+        self._status.setText("conda 升级失败")
+        QMessageBox.critical(self, "升级 conda 失败", str(error))
 
     @staticmethod
     def _text(value: str, object_name: str = "DetailValue") -> QLabel:

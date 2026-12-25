@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 
 from envarium.core.models import Environment, EnvKind, OverviewData, PythonToolchain
 from envarium.core.ports import LineSink, RuntimeProbe
@@ -31,3 +32,7 @@ class OverviewService:
     def upgrade_pip(self, toolchain: PythonToolchain, log: LineSink) -> None:
         """升级系统 Python 附带的 pip；阻塞调用，应由后台任务执行。"""
         self._probe.upgrade_pip(toolchain.environment.interpreter, log)
+
+    def upgrade_conda(self, executable: Path, log: LineSink) -> None:
+        """升级 base 环境中的 conda；阻塞调用，应由后台任务执行。"""
+        self._probe.upgrade_conda(executable, log)

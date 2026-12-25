@@ -104,3 +104,14 @@ class WindowsRuntimeProbe:
         )
         if returncode != 0:
             raise AppError(f"pip 升级失败（返回码 {returncode}），详见运行日志。")
+
+    def upgrade_conda(self, executable: Path, log: LineSink) -> None:
+        """升级 base 环境中的 conda，沿用用户已配置的 conda 频道。"""
+        returncode = self._runner.stream(
+            [executable, "update", "-n", "base", "conda", "-y"], on_line=log
+        )
+        if returncode != 0:
+            raise AppError(
+                f"conda 升级失败（返回码 {returncode}），请关闭占用 conda 的终端后重试，"
+                "详见运行日志。"
+            )

@@ -102,6 +102,33 @@ def test_upgrade_pip_raises_when_command_fails(tmp_path: Path, fake_runner) -> N
         WindowsRuntimeProbe(runner).upgrade_pip(interpreter, lambda _line: None)
 
 
+def test_upgrade_conda_updates_base_environment(tmp_path: Path, fake_runner) -> None:
+    conda = tmp_path / "Scripts" / "conda.exe"
+    conda.parent.mkdir(parents=True)
+    conda.write_bytes(b"")
+    command = (str(conda), "update", "-n", "base", "conda", "-y")
+    runner = fake_runner(stream_lines={command: ["Collecting package metadata"]})
+    lines: list[str] = []
+
+    WindowsRuntimeProbe(runner).upgrade_conda(conda, lines.append)
+
+    assert runner.calls == [command]
+    assert lines == ["Collecting package metadata"]
+
+
+def test_upgrade_conda_raises_and_mentions_running_terminals(
+    tmp_path: Path, fake_runner
+) -> None:
+    conda = tmp_path / "Scripts" / "conda.exe"
+    conda.parent.mkdir(parents=True)
+    conda.write_bytes(b"")
+    command = (str(conda), "update", "-n", "base", "conda", "-y")
+    runner = fake_runner(stream_returncodes={command: 1})
+
+    with pytest.raises(AppError, match="关闭占用 conda"):
+        WindowsRuntimeProbe(runner).upgrade_conda(conda, lambda _line: None)
+
+
 def test_has_externally_managed_marker_detects_pep668_file(tmp_path: Path) -> None:
     marker = tmp_path / "Lib" / "EXTERNALLY-MANAGED"
     marker.parent.mkdir(parents=True)
