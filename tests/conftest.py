@@ -28,16 +28,33 @@ class FakeRunner:
         self.calls: list[tuple[str, ...]] = []
 
     def run(
-        self, command, *, cwd: Path | None = None, timeout: float | None = None
+        self,
+        command,
+        *,
+        cwd: Path | None = None,
+        timeout: float | None = None,
+        cancel=None,
     ) -> CommandResult:
         args = tuple(str(part) for part in command)
         self.calls.append(args)
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         assert args in self.responses, f"未预置命令：{args}"
         return CommandResult(args, self.returncodes.get(args, 0), self.responses[args], "")
 
-    def stream(self, command, *, on_line, cwd: Path | None = None) -> int:
+    def stream(
+        self,
+        command,
+        *,
+        on_line,
+        cwd: Path | None = None,
+        timeout: float | None = None,
+        cancel=None,
+    ) -> int:
         args = tuple(str(part) for part in command)
         self.calls.append(args)
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         for line in self.stream_lines.get(args, []):
             on_line(line)
         return self.stream_returncodes.get(args, 0)

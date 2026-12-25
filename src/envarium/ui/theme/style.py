@@ -60,7 +60,7 @@ QLabel#DangerText {
 QLabel#SectionTitle {
     font-weight: 600;
 }
-QDialog, QMessageBox, QProgressDialog {
+QDialog, QMessageBox {
     background: $window;
     color: $text;
 }

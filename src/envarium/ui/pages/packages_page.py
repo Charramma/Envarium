@@ -19,14 +19,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from envarium.core.models import Environment, Package
+from envarium.core.cancellation import CancelToken
+from envarium.core.models import Environment, EnvKind, Package, PackageSource
 from envarium.core.ports import LineSink
 from envarium.services.package_service import PackageService
-from envarium.ui.labels import KIND_LABELS
-from envarium.ui.tasks import BackgroundRunner
+from envarium.ui.labels import KIND_LABELS, PACKAGE_SOURCE_LABELS
+from envarium.ui.tasks import BackgroundRunner, JobHandle
 from envarium.ui.widgets.combo import ComboBox
 
-_HEADERS = ("名称", "版本")
+_HEADERS = ("名称", "版本", "来源")
 _INVALID_INDEX = QModelIndex()
 
 
@@ -59,9 +60,13 @@ class PackageTableModel(QAbstractTableModel):
             return None
         package = self._packages[index.row()]
         if role == Qt.ItemDataRole.DisplayRole:
-            return package.name if index.column() == 0 else package.version
+            if index.column() == 0:
+                return package.name
+            if index.column() == 1:
+                return package.version
+            return PACKAGE_SOURCE_LABELS[package.source]
         if role == Qt.ItemDataRole.ToolTipRole:
-            return f"{package.name} {package.version}"
+            return f"{package.name} {package.version}（{PACKAGE_SOURCE_LABELS[package.source]}）"
         return None
 
 
@@ -72,7 +77,8 @@ class _PackageFilter(QSortFilterProxyModel):
 
     def set_needle(self, needle: str) -> None:
         self._needle = needle.strip().lower()
-        self.invalidateFilter()
+        self.beginFilterChange()
+        self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
         if not self._needle:
@@ -95,6 +101,7 @@ class PackagesPage(QWidget):
         self._by_key: dict[str, Environment] = {}
         self._packages: list[Package] = []
         self._busy = False
+        self._job: JobHandle | None = None
 
         title = QLabel("包管理")
         title.setObjectName("PageTitle")
@@ -130,15 +137,23 @@ class PackagesPage(QWidget):
         header = self._table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         self._table.setColumnWidth(1, 160)
+        self._table.setColumnWidth(2, 90)
 
         self._install_input = QLineEdit()
         self._install_input.setPlaceholderText(
             "输入包名，多个用空格分隔，例如 numpy pandas==2.2.0"
         )
+        self._source_combo = ComboBox()
+        for source in PackageSource:
+            self._source_combo.addItem(PACKAGE_SOURCE_LABELS[source], source.value)
+        self._source_combo.setFixedWidth(110)
         self._install_button = QPushButton("安装")
         self._install_button.setObjectName("Primary")
         self._uninstall_button = QPushButton("卸载")
+        self._cancel_button = QPushButton("取消")
+        self._cancel_button.setVisible(False)
 
         log_label = QLabel("操作日志")
         log_label.setObjectName("SectionTitle")
@@ -162,8 +177,10 @@ class PackagesPage(QWidget):
         install_row = QHBoxLayout()
         install_row.setSpacing(10)
         install_row.addWidget(self._install_input, 1)
+        install_row.addWidget(self._source_combo)
         install_row.addWidget(self._install_button)
         install_row.addWidget(self._uninstall_button)
+        install_row.addWidget(self._cancel_button)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -184,6 +201,7 @@ class PackagesPage(QWidget):
         )
         self._install_button.clicked.connect(self._install)
         self._uninstall_button.clicked.connect(self._uninstall)
+        self._cancel_button.clicked.connect(self._cancel_stream)
         self._install_input.returnPressed.connect(self._install)
 
         self._update_buttons()
@@ -244,7 +262,7 @@ class PackagesPage(QWidget):
         self._refresh_button.setEnabled(False)
         self._status.setText("正在读取包列表…")
         self._runner.submit(
-            lambda: self._service.list(environment),
+            lambda _cancel: self._service.list(environment),
             on_done=lambda packages: self._on_packages(environment, packages),
             on_error=lambda error: self._on_packages_failed(environment, error),
         )
@@ -275,6 +293,12 @@ class PackagesPage(QWidget):
         available = (
             environment is not None and environment.available and not self._busy
         )
+        is_conda = environment is not None and environment.kind is EnvKind.CONDA
+        self._source_combo.setEnabled(available and is_conda)
+        if environment is not None and not is_conda:
+            self._source_combo.setCurrentIndex(
+                self._source_combo.findData(PackageSource.PYPI.value)
+            )
         self._install_button.setEnabled(available)
         self._uninstall_button.setEnabled(available and self._selected_package() is not None)
 
@@ -284,9 +308,12 @@ class PackagesPage(QWidget):
         if environment is None or not specs:
             return
         self._install_input.clear()
+        source = PackageSource(self._source_combo.currentData())
         self._run_stream(
             "安装",
-            lambda log: self._service.install(environment, specs, log),
+            lambda log, cancel: self._service.install(
+                environment, specs, source, log, cancel
+            ),
         )
 
     def _uninstall(self) -> None:
@@ -297,7 +324,8 @@ class PackagesPage(QWidget):
         confirmed = QMessageBox.question(
             self,
             "卸载包",
-            f"确定从「{environment.name}」卸载 {package.name} {package.version}？",
+            f"确定从「{environment.name}」卸载 "
+            f"{PACKAGE_SOURCE_LABELS[package.source]} 包 {package.name} {package.version}？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -305,36 +333,52 @@ class PackagesPage(QWidget):
             return
         self._run_stream(
             "卸载",
-            lambda log: self._service.uninstall(environment, package.name, log),
+            lambda log, cancel: self._service.uninstall(environment, package, log, cancel),
         )
 
-    def _run_stream(self, action: str, work: Callable[[LineSink], None]) -> None:
+    def _run_stream(self, action: str, work: Callable[[LineSink, CancelToken], None]) -> None:
         self._busy = True
         self._combo.setEnabled(False)
+        self._source_combo.setEnabled(False)
         self._refresh_button.setEnabled(False)
         self._install_button.setEnabled(False)
         self._uninstall_button.setEnabled(False)
+        self._cancel_button.setEnabled(True)
+        self._cancel_button.setVisible(True)
         self._status.setText(f"正在{action}…")
         self._log.clear()
-        self._runner.submit_stream(
+        self._job = self._runner.submit_stream(
             work,
             on_line=self._log.appendPlainText,
             on_done=lambda _result: self._on_stream_done(action),
             on_error=self._on_stream_failed,
+            on_cancelled=lambda: self._on_stream_cancelled(),
         )
 
+    def _cancel_stream(self) -> None:
+        if self._job is None:
+            return
+        self._job.cancel()
+        self._cancel_button.setEnabled(False)
+        self._status.setText("正在取消…")
+
     def _on_stream_done(self, action: str) -> None:
-        self._busy = False
-        self._combo.setEnabled(True)
-        self._refresh_button.setEnabled(True)
-        self._status.setText(f"{action}完成")
-        self._update_buttons()
+        self._finish_stream(f"{action}完成")
+        self._reload()
+
+    def _on_stream_cancelled(self) -> None:
+        self._finish_stream("已取消")
         self._reload()
 
     def _on_stream_failed(self, error: Exception) -> None:
+        self._finish_stream("操作失败")
+        QMessageBox.critical(self, "操作失败", str(error))
+
+    def _finish_stream(self, status: str) -> None:
         self._busy = False
+        self._job = None
         self._combo.setEnabled(True)
         self._refresh_button.setEnabled(True)
-        self._status.setText("操作失败")
+        self._cancel_button.setVisible(False)
+        self._status.setText(status)
         self._update_buttons()
-        QMessageBox.critical(self, "操作失败", str(error))

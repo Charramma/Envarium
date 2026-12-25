@@ -6,12 +6,14 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Protocol
 
+from envarium.core.cancellation import CancelToken
 from envarium.core.mirror_presets import Mirror
 from envarium.core.models import (
     CondaChannel,
     CondaRuntime,
     Environment,
     Package,
+    PackageSource,
     PythonToolchain,
     SystemInfo,
     TerminalKind,
@@ -40,30 +42,54 @@ class EnvironmentOperator(Protocol):
     """对环境执行创建、变更与外部程序唤起。"""
 
     def create_venv(
-        self, interpreter: Path, target: Path, *, system_site_packages: bool
+        self,
+        interpreter: Path,
+        target: Path,
+        *,
+        system_site_packages: bool,
+        cancel: CancelToken,
     ) -> None: ...
 
     def create_conda(
-        self, name: str, python_version: str, channel: CondaChannel
+        self, name: str, python_version: str, channel: CondaChannel, cancel: CancelToken
     ) -> None: ...
 
     def list_conda_python_versions(self, channel: CondaChannel) -> list[str]: ...
 
-    def remove(self, environment: Environment) -> None: ...
+    def remove(self, environment: Environment, cancel: CancelToken) -> None: ...
 
-    def rename(self, environment: Environment, new_name: str) -> None: ...
+    def rename(self, environment: Environment, new_name: str, cancel: CancelToken) -> None: ...
 
-    def clone(self, environment: Environment, new_name: str) -> None: ...
+    def clone(self, environment: Environment, new_name: str, cancel: CancelToken) -> None: ...
 
     def list_packages(self, environment: Environment) -> list[Package]: ...
 
-    def install(self, environment: Environment, specs: Sequence[str], log: LineSink) -> None: ...
+    def install(
+        self,
+        environment: Environment,
+        specs: Sequence[str],
+        source: PackageSource,
+        log: LineSink,
+        cancel: CancelToken,
+    ) -> None: ...
 
-    def uninstall(self, environment: Environment, name: str, log: LineSink) -> None: ...
+    def uninstall(
+        self, environment: Environment, package: Package, log: LineSink, cancel: CancelToken
+    ) -> None: ...
 
-    def configure_mirror(self, mirror: Mirror) -> None: ...
+    def activation_command(self, environment: Environment, terminal: TerminalKind) -> str: ...
 
     def open_terminal(self, environment: Environment, terminal: TerminalKind) -> None: ...
+
+
+class MirrorOperator(Protocol):
+    """写入或恢复当前用户级的镜像配置。"""
+
+    def apply(self, mirror: Mirror) -> None: ...
+
+    def restore(self) -> None: ...
+
+    def backup_available(self) -> bool: ...
 
 
 class RuntimeProbe(Protocol):
@@ -77,6 +103,6 @@ class RuntimeProbe(Protocol):
 
     def conda_runtime(self) -> CondaRuntime | None: ...
 
-    def upgrade_pip(self, interpreter: Path, log: LineSink) -> None: ...
+    def upgrade_pip(self, interpreter: Path, log: LineSink, cancel: CancelToken) -> None: ...
 
-    def upgrade_conda(self, executable: Path, log: LineSink) -> None: ...
+    def upgrade_conda(self, executable: Path, log: LineSink, cancel: CancelToken) -> None: ...

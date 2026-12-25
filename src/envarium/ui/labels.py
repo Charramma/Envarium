@@ -1,6 +1,12 @@
 """展示文案：领域枚举到界面文本的唯一映射。"""
 
-from envarium.core.models import CondaChannel, EnvKind, ExportFormat, TerminalKind
+from envarium.core.models import (
+    CondaChannel,
+    EnvKind,
+    ExportFormat,
+    PackageSource,
+    TerminalKind,
+)
 
 KIND_LABELS: dict[EnvKind, str] = {
     EnvKind.PYTHON: "Python",
@@ -11,6 +17,11 @@ KIND_LABELS: dict[EnvKind, str] = {
 CHANNEL_LABELS: dict[CondaChannel, str] = {
     CondaChannel.DEFAULTS: "defaults（官方源）",
     CondaChannel.CONDA_FORGE: "conda-forge（社区源）",
+}
+
+PACKAGE_SOURCE_LABELS: dict[PackageSource, str] = {
+    PackageSource.CONDA: "conda",
+    PackageSource.PYPI: "PyPI",
 }
 
 TERMINAL_LABELS: dict[TerminalKind, str] = {

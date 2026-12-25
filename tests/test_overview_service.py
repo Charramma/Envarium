@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from envarium.core.cancellation import CancelToken
 from envarium.core.models import (
     CondaRuntime,
     Environment,
@@ -37,7 +38,7 @@ class FakeProbe:
     def conda_runtime(self) -> CondaRuntime | None:
         return CondaRuntime(executable=Path("C:/miniconda3/conda.exe"), version="24.9.2")
 
-    def upgrade_pip(self, interpreter: Path, log) -> None:
+    def upgrade_pip(self, interpreter: Path, log, cancel: CancelToken) -> None:
         log("upgrading")
         self.upgraded.append(interpreter)
 
@@ -74,7 +75,7 @@ def test_upgrade_pip_delegates_to_probe_with_interpreter(tmp_path: Path) -> None
     toolchain = PythonToolchain(environment=environment)
     lines: list[str] = []
 
-    service.upgrade_pip(toolchain, lines.append)
+    service.upgrade_pip(toolchain, lines.append, CancelToken())
 
     assert probe.upgraded == [environment.interpreter]
     assert lines == ["upgrading"]

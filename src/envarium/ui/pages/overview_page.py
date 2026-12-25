@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -17,10 +17,13 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import isValid
 
+from envarium.core.cancellation import CancelToken
 from envarium.core.models import CondaRuntime, Environment, OverviewData, PythonToolchain
+from envarium.core.ports import LineSink
 from envarium.services.overview_service import OverviewService
-from envarium.ui.tasks import BackgroundRunner
+from envarium.ui.tasks import BackgroundRunner, JobHandle
 
 logger = logging.getLogger(__name__)
 
@@ -55,11 +58,15 @@ class OverviewPage(QWidget):
         self._environments: list[Environment] = []
         self._probed_keys: tuple[tuple[str, str], ...] | None = None
         self._probe_token = 0
+        self._job: JobHandle | None = None
 
         title = QLabel("概览")
         title.setObjectName("PageTitle")
         self._status = QLabel()
         self._status.setObjectName("StatusLabel")
+        self._cancel_button = QPushButton("取消升级")
+        self._cancel_button.setVisible(False)
+        self._cancel_button.clicked.connect(self._cancel_upgrade)
         self._refresh_button = QPushButton("刷新")
         self._refresh_button.setObjectName("Primary")
         self._refresh_button.clicked.connect(self.refresh)
@@ -69,6 +76,7 @@ class OverviewPage(QWidget):
         header.addWidget(title)
         header.addStretch(1)
         header.addWidget(self._status)
+        header.addWidget(self._cancel_button)
         header.addWidget(self._refresh_button)
 
         container = QWidget()
@@ -128,7 +136,7 @@ class OverviewPage(QWidget):
         self._status.setText("正在读取运行时信息…")
         self._status.setToolTip("")
         self._runner.submit(
-            lambda: self._service.snapshot(environments),
+            lambda _cancel: self._service.snapshot(environments),
             on_done=lambda data: self._show_data(token, data),
             on_error=lambda error: self._show_error(token, error),
         )
@@ -188,7 +196,9 @@ class OverviewPage(QWidget):
             row.addWidget(self._hint("外部管理的 Python，不支持升级 pip"))
         button = QPushButton("升级 pip")
         button.setEnabled(
-            toolchain.pip_path is not None and not toolchain.externally_managed
+            toolchain.pip_path is not None
+            and not toolchain.externally_managed
+            and self._job is None
         )
         button.clicked.connect(
             lambda _checked=False, item=toolchain, target=button: self._upgrade_pip(
@@ -210,6 +220,7 @@ class OverviewPage(QWidget):
         row.addWidget(self._text(f"conda {data.conda.version or '版本未知'}"))
         row.addStretch(1)
         button = QPushButton("升级 conda")
+        button.setEnabled(self._job is None)
         button.clicked.connect(
             lambda _checked=False, target=button, runtime=data.conda: self._upgrade_conda(
                 runtime, target
@@ -252,44 +263,78 @@ class OverviewPage(QWidget):
             body.addWidget(self._hint(str(environment.path)))
 
     def _upgrade_pip(self, toolchain: PythonToolchain, button: QPushButton) -> None:
-        button.setEnabled(False)
-        self._status.setText(
-            f"正在升级 Python {toolchain.environment.version} 的 pip…"
+        self._start_upgrade(
+            button,
+            running=f"正在升级 Python {toolchain.environment.version} 的 pip…",
+            failure="升级 pip 失败",
+            success="pip 已升级",
+            work=lambda log, cancel: self._service.upgrade_pip(toolchain, log, cancel),
         )
-        self._runner.submit_stream(
-            lambda log: self._service.upgrade_pip(toolchain, log),
-            on_line=lambda _line: None,
-            on_done=lambda _result: self._pip_upgraded(),
-            on_error=lambda error: self._pip_failed(button, error),
-        )
-
-    def _pip_upgraded(self) -> None:
-        self._status.setText("pip 已升级")
-        self._probe()
-
-    def _pip_failed(self, button: QPushButton, error: Exception) -> None:
-        button.setEnabled(True)
-        self._status.setText("pip 升级失败")
-        QMessageBox.critical(self, "升级 pip 失败", str(error))
 
     def _upgrade_conda(self, runtime: CondaRuntime, button: QPushButton) -> None:
-        button.setEnabled(False)
-        self._status.setText("正在升级 conda…")
-        self._runner.submit_stream(
-            lambda log: self._service.upgrade_conda(runtime.executable, log),
-            on_line=lambda _line: None,
-            on_done=lambda _result: self._conda_upgraded(),
-            on_error=lambda error: self._conda_failed(button, error),
+        self._start_upgrade(
+            button,
+            running="正在升级 conda…",
+            failure="升级 conda 失败",
+            success="conda 已升级",
+            work=lambda log, cancel: self._service.upgrade_conda(
+                runtime.executable, log, cancel
+            ),
         )
 
-    def _conda_upgraded(self) -> None:
-        self._status.setText("conda 已升级")
+    def _start_upgrade(
+        self,
+        button: QPushButton,
+        *,
+        running: str,
+        failure: str,
+        success: str,
+        work: Callable[[LineSink, CancelToken], None],
+    ) -> None:
+        if self._job is not None:
+            self._status.setText("已有升级任务在进行，请等待或取消。")
+            return
+        button.setEnabled(False)
+        self._status.setText(running)
+        self._cancel_button.setEnabled(True)
+        self._cancel_button.setVisible(True)
+        self._job = self._runner.submit_stream(
+            work,
+            on_line=lambda _line: None,
+            on_done=lambda _result: self._upgrade_finished(success),
+            on_error=lambda error: self._upgrade_failed(button, failure, error),
+            on_cancelled=lambda: self._upgrade_cancelled(button),
+        )
+
+    def _cancel_upgrade(self) -> None:
+        if self._job is None:
+            return
+        self._job.cancel()
+        self._cancel_button.setEnabled(False)
+        self._status.setText("正在取消…")
+
+    def _upgrade_finished(self, status: str) -> None:
+        self._close_upgrade()
+        self._status.setText(status)
         self._probe()
 
-    def _conda_failed(self, button: QPushButton, error: Exception) -> None:
-        button.setEnabled(True)
-        self._status.setText("conda 升级失败")
-        QMessageBox.critical(self, "升级 conda 失败", str(error))
+    def _upgrade_cancelled(self, button: QPushButton) -> None:
+        self._close_upgrade()
+        if isValid(button):
+            button.setEnabled(True)
+        self._status.setText("已取消升级")
+        self._probe()
+
+    def _upgrade_failed(self, button: QPushButton, title: str, error: Exception) -> None:
+        self._close_upgrade()
+        if isValid(button):
+            button.setEnabled(True)
+        self._status.setText(title)
+        QMessageBox.critical(self, title, str(error))
+
+    def _close_upgrade(self) -> None:
+        self._job = None
+        self._cancel_button.setVisible(False)
 
     @staticmethod
     def _text(value: str, object_name: str = "DetailValue") -> QLabel:

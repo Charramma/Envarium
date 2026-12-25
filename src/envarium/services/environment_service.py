@@ -9,8 +9,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from envarium.core.cancellation import CancelToken
 from envarium.core.errors import AppError, ErrorKind, classify_os_error
-from envarium.core.mirror_presets import Mirror
 from envarium.core.models import (
     CondaChannel,
     Environment,
@@ -89,18 +89,19 @@ class EnvironmentService:
         logger.info("环境刷新完成：%d 个", len(environments))
         return environments
 
-    def create(self, request: VenvRequest | CondaRequest) -> Environment:
+    def create(self, request: VenvRequest | CondaRequest, cancel: CancelToken) -> Environment:
         """创建环境并立即纳入环境库。"""
         if isinstance(request, VenvRequest):
             self._operations.create_venv(
                 request.interpreter,
                 request.target,
                 system_site_packages=request.system_site_packages,
+                cancel=cancel,
             )
             self._remember_path(request.target)
             return self._require(self.refresh(), key=normalize_path(request.target))
         name = self._validate_name(request.name)
-        self._operations.create_conda(name, request.python_version, request.channel)
+        self._operations.create_conda(name, request.python_version, request.channel, cancel)
         return self._require(self.refresh(), name=name)
 
     def conda_python_versions(self, channel: CondaChannel) -> list[str]:
@@ -126,32 +127,34 @@ class EnvironmentService:
         self._forget(environment)
         return self.refresh()
 
-    def remove(self, environment: Environment) -> None:
+    def remove(self, environment: Environment, cancel: CancelToken) -> None:
         if not environment.removable:
             raise AppError(
                 "系统安装的 Python 与 conda base 环境不支持删除。", kind=ErrorKind.INVALID
             )
-        self._operations.remove(environment)
+        self._operations.remove(environment, cancel)
         self._forget(environment)
         self._metrics.pop(environment.key, None)
 
-    def rename(self, environment: Environment, new_name: str) -> Environment:
+    def rename(
+        self, environment: Environment, new_name: str, cancel: CancelToken
+    ) -> Environment:
         if not environment.renamable:
             raise AppError("该环境不支持重命名。", kind=ErrorKind.INVALID)
         name = self._validate_name(new_name)
         new_path = environment.path.with_name(name)
-        self._operations.rename(environment, name)
+        self._operations.rename(environment, name, cancel)
         self._forget(environment)
         if environment.kind is EnvKind.VENV:
             self._remember_path(new_path)
             return self._require(self.refresh(), key=normalize_path(new_path))
         return self._require(self.refresh(), name=name)
 
-    def clone(self, environment: Environment, new_name: str) -> Environment:
+    def clone(self, environment: Environment, new_name: str, cancel: CancelToken) -> Environment:
         if not environment.cloneable:
             raise AppError("仅 conda 环境支持克隆。", kind=ErrorKind.INVALID)
         name = self._validate_name(new_name)
-        self._operations.clone(environment, name)
+        self._operations.clone(environment, name, cancel)
         return self._require(self.refresh(), name=name)
 
     def export(
@@ -219,22 +222,23 @@ class EnvironmentService:
             measured[environment.key] = metrics
         return measured
 
+    def activation_command(self, environment: Environment, terminal: TerminalKind) -> str:
+        """生成在终端中激活环境的命令，与打开终端使用同一实现。"""
+        return self._operations.activation_command(environment, terminal)
+
     def open_terminal(self, environment: Environment, terminal: TerminalKind) -> None:
         self._operations.open_terminal(environment, terminal)
-
-    def configure_mirror(self, mirror: Mirror) -> None:
-        """写入用户级 pip / conda 镜像配置；阻塞调用，应由后台任务执行。"""
-        self._operations.configure_mirror(mirror)
 
     def _annotate(self, environments: Sequence[Environment]) -> list[Environment]:
         """刷新由文件系统推导的运行时状态：是否可用、是否在当前 PATH 中。"""
         active = shutil.which("python")
-        active_key = normalize_path(Path(active)) if active else ""
+        active_key = normalize_path(Path(active).resolve()) if active else ""
         return [
             environment.model_copy(
                 update={
                     "available": environment.interpreter.is_file(),
-                    "on_path": bool(active_key) and environment.key == active_key,
+                    "on_path": bool(active_key)
+                    and normalize_path(environment.interpreter.resolve()) == active_key,
                 }
             )
             for environment in environments

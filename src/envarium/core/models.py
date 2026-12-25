@@ -87,6 +87,13 @@ class Environment(BaseModel):
         return self.kind is EnvKind.CONDA and not self.is_base
 
 
+class PackageSource(StrEnum):
+    """包来源：conda 频道安装，或 pip 从 PyPI 安装。"""
+
+    CONDA = "conda"
+    PYPI = "pypi"
+
+
 class Package(BaseModel):
     """环境中的一个已安装包。"""
 
@@ -94,6 +101,7 @@ class Package(BaseModel):
 
     name: str
     version: str
+    source: PackageSource = PackageSource.CONDA
 
 
 class EnvironmentMetrics(BaseModel):

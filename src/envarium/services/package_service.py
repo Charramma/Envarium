@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from envarium.core.models import Environment, Package
+from envarium.core.cancellation import CancelToken
+from envarium.core.models import Environment, Package, PackageSource
 from envarium.core.ports import EnvironmentOperator, LineSink
 
 
@@ -18,8 +19,17 @@ class PackageService:
         packages = self._operations.list_packages(environment)
         return sorted(packages, key=lambda package: package.name.lower())
 
-    def install(self, environment: Environment, specs: Sequence[str], log: LineSink) -> None:
-        self._operations.install(environment, specs, log)
+    def install(
+        self,
+        environment: Environment,
+        specs: Sequence[str],
+        source: PackageSource,
+        log: LineSink,
+        cancel: CancelToken,
+    ) -> None:
+        self._operations.install(environment, specs, source, log, cancel)
 
-    def uninstall(self, environment: Environment, name: str, log: LineSink) -> None:
-        self._operations.uninstall(environment, name, log)
+    def uninstall(
+        self, environment: Environment, package: Package, log: LineSink, cancel: CancelToken
+    ) -> None:
+        self._operations.uninstall(environment, package, log, cancel)

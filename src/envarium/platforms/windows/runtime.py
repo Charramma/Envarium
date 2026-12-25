@@ -7,6 +7,7 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
+from envarium.core.cancellation import CancelToken
 from envarium.core.errors import AppError
 from envarium.core.models import (
     CondaRuntime,
@@ -23,6 +24,7 @@ _WINDOWS_11_BUILD = 22000
 _ARCHITECTURES = {"AMD64": "x64", "ARM64": "arm64", "x86": "x86"}
 _PIP_VERSION = re.compile(r"^pip\s+(\S+)\s+from\s+(.+?)\s+\(python", re.IGNORECASE)
 _CONDA_VERSION = re.compile(r"conda\s+(\S+)")
+_UPGRADE_TIMEOUT = 1200.0
 
 
 def describe_system(name: str, release: str, version: str, machine: str) -> SystemInfo:
@@ -98,17 +100,23 @@ class WindowsRuntimeProbe:
         version = parse_conda_version(result.stdout) if result.ok else ""
         return CondaRuntime(executable=executable, version=version)
 
-    def upgrade_pip(self, interpreter: Path, log: LineSink) -> None:
+    def upgrade_pip(self, interpreter: Path, log: LineSink, cancel: CancelToken) -> None:
         returncode = self._runner.stream(
-            [interpreter, "-m", "pip", "install", "--upgrade", "pip"], on_line=log
+            [interpreter, "-m", "pip", "install", "--upgrade", "pip"],
+            on_line=log,
+            timeout=_UPGRADE_TIMEOUT,
+            cancel=cancel,
         )
         if returncode != 0:
             raise AppError(f"pip 升级失败（返回码 {returncode}），详见运行日志。")
 
-    def upgrade_conda(self, executable: Path, log: LineSink) -> None:
+    def upgrade_conda(self, executable: Path, log: LineSink, cancel: CancelToken) -> None:
         """升级 base 环境中的 conda，沿用用户已配置的 conda 频道。"""
         returncode = self._runner.stream(
-            [executable, "update", "-n", "base", "conda", "-y"], on_line=log
+            [executable, "update", "-n", "base", "conda", "-y"],
+            on_line=log,
+            timeout=_UPGRADE_TIMEOUT,
+            cancel=cancel,
         )
         if returncode != 0:
             raise AppError(

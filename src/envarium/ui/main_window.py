@@ -16,6 +16,7 @@ from envarium.core.models import Environment
 from envarium.infrastructure.config_store import AppConfig, ConfigStore, Theme
 from envarium.infrastructure.run_log import RunLog
 from envarium.services.environment_service import EnvironmentService
+from envarium.services.mirror_service import MirrorService
 from envarium.services.overview_service import OverviewService
 from envarium.services.package_service import PackageService
 from envarium.ui.pages.about_page import AboutPage
@@ -36,6 +37,7 @@ class MainWindow(QMainWindow):
         environment_service: EnvironmentService,
         overview_service: OverviewService,
         package_service: PackageService,
+        mirror_service: MirrorService,
         config_store: ConfigStore,
         config: AppConfig,
         run_log: RunLog,
@@ -61,7 +63,7 @@ class MainWindow(QMainWindow):
         )
         self._packages_page = PackagesPage(package_service, self._runner)
         self._settings_page = SettingsPage(
-            config, config_store, environment_service, self._runner
+            config, config_store, mirror_service, self._runner
         )
         self._about_page = AboutPage()
         for page in (

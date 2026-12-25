@@ -5,8 +5,9 @@ from pathlib import Path
 
 import pytest
 
+from envarium.core.cancellation import CancelToken
 from envarium.core.errors import AppError, ErrorKind
-from envarium.core.models import Environment, EnvKind, ExportFormat, Package
+from envarium.core.models import Environment, EnvKind, ExportFormat, Package, TerminalKind
 from envarium.infrastructure.config_store import AppConfig, ConfigStore
 from envarium.services.environment_service import (
     CondaRequest,
@@ -66,14 +67,19 @@ class StubOperations:
         self.removed: Environment | None = None
         self._packages = packages or {}
 
-    def create_venv(self, interpreter: Path, target: Path, *, system_site_packages: bool) -> None:
+    def create_venv(
+        self, interpreter: Path, target: Path, *, system_site_packages: bool, cancel: CancelToken
+    ) -> None:
         self.created_venv = (interpreter, target, system_site_packages)
 
-    def remove(self, environment: Environment) -> None:
+    def remove(self, environment: Environment, cancel: CancelToken) -> None:
         self.removed = environment
 
     def list_packages(self, environment: Environment) -> list[Package]:
         return self._packages.get(environment.key, [])
+
+    def activation_command(self, environment: Environment, terminal: TerminalKind) -> str:
+        return f"{terminal.value}::{environment.name}"
 
 
 def test_merge_prefers_conda_over_other_sources(tmp_path: Path) -> None:
@@ -135,6 +141,26 @@ def test_manual_environment_marks_missing_path_as_unavailable(tmp_path: Path) ->
     assert refreshed[0].available is False
 
 
+def test_refresh_marks_environment_whose_interpreter_is_on_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    activated = create_real_environment(tmp_path, EnvKind.VENV, "activated")
+    other = create_real_environment(tmp_path, EnvKind.VENV, "other")
+    service = EnvironmentService(
+        StubProvider(installations=[activated, other]), StubOperations(), store
+    )
+    monkeypatch.setattr(
+        "envarium.services.environment_service.shutil.which",
+        lambda name: str(activated.interpreter) if name == "python" else None,
+    )
+
+    refreshed = {environment.name: environment for environment in service.refresh()}
+
+    assert refreshed["activated"].on_path is True
+    assert refreshed["other"].on_path is False
+
+
 def test_add_manual_persists_and_validates(tmp_path: Path) -> None:
     store = ConfigStore(tmp_path / "config.json")
     real = create_real_environment(tmp_path, EnvKind.VENV, "dev")
@@ -173,7 +199,7 @@ def test_create_venv_remembers_environment(tmp_path: Path) -> None:
     operations = StubOperations()
     service = EnvironmentService(provider, operations, store)
 
-    result = service.create(VenvRequest(tmp_path / "python.exe", target))
+    result = service.create(VenvRequest(tmp_path / "python.exe", target), CancelToken())
 
     assert operations.created_venv == (tmp_path / "python.exe", target, False)
     assert result.key == created.key
@@ -185,9 +211,19 @@ def test_create_conda_validates_name(tmp_path: Path) -> None:
     service = EnvironmentService(StubProvider(), StubOperations(), store)
 
     with pytest.raises(AppError) as error:
-        service.create(CondaRequest("bad/name", "3.12"))
+        service.create(CondaRequest("bad/name", "3.12"), CancelToken())
 
     assert error.value.kind is ErrorKind.INVALID
+
+
+def test_activation_command_delegates_to_operations(tmp_path: Path) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    environment = make_environment(tmp_path / "env", EnvKind.VENV, "dev")
+    service = EnvironmentService(StubProvider(), StubOperations(), store)
+
+    command = service.activation_command(environment, TerminalKind.CMD)
+
+    assert command == "cmd::dev"
 
 
 def test_remove_rejects_system_python(tmp_path: Path) -> None:
@@ -197,7 +233,7 @@ def test_remove_rejects_system_python(tmp_path: Path) -> None:
     installed = make_environment(tmp_path / "Python313", EnvKind.PYTHON, "Python 3.13")
 
     with pytest.raises(AppError) as error:
-        service.remove(installed)
+        service.remove(installed, CancelToken())
 
     assert error.value.kind is ErrorKind.INVALID
     assert operations.removed is None
@@ -294,7 +330,9 @@ def test_export_json_snapshot_contains_environment_and_packages(tmp_path: Path) 
 
     snapshot = json.loads(target.read_text(encoding="utf-8"))
     assert snapshot["environment"]["name"] == "dev"
-    assert snapshot["packages"] == [{"name": "requests", "version": "2.32.0"}]
+    assert snapshot["packages"] == [
+        {"name": "requests", "version": "2.32.0", "source": "conda"}
+    ]
 
 
 def test_compare_reports_differences_in_both_directions(tmp_path: Path) -> None:

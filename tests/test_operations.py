@@ -7,8 +7,16 @@ from pathlib import Path
 
 import pytest
 
+from envarium.core.cancellation import CancelledError, CancelToken
 from envarium.core.errors import AppError, ErrorKind
-from envarium.core.models import CondaChannel, Environment, EnvKind, TerminalKind
+from envarium.core.models import (
+    CondaChannel,
+    Environment,
+    EnvKind,
+    Package,
+    PackageSource,
+    TerminalKind,
+)
 from envarium.platforms.windows.filesystem import (
     directory_metrics,
     metrics_signature,
@@ -44,7 +52,9 @@ def test_create_venv_invokes_module(tmp_path: Path, fake_runner) -> None:
     runner = fake_runner({(str(interpreter), "-m", "venv", str(target)): ""})
     operations = WindowsOperations(runner)
 
-    operations.create_venv(interpreter, target, system_site_packages=False)
+    operations.create_venv(
+        interpreter, target, system_site_packages=False, cancel=CancelToken()
+    )
 
     assert runner.calls == [(str(interpreter), "-m", "venv", str(target))]
 
@@ -56,7 +66,9 @@ def test_create_venv_with_system_site_packages(tmp_path: Path, fake_runner) -> N
         {(str(interpreter), "-m", "venv", "--system-site-packages", str(target)): ""}
     )
 
-    WindowsOperations(runner).create_venv(interpreter, target, system_site_packages=True)
+    WindowsOperations(runner).create_venv(
+        interpreter, target, system_site_packages=True, cancel=CancelToken()
+    )
 
     assert runner.calls[-1][3] == "--system-site-packages"
 
@@ -68,7 +80,7 @@ def test_create_venv_rejects_non_empty_target(tmp_path: Path, fake_runner) -> No
 
     with pytest.raises(AppError) as error:
         WindowsOperations(fake_runner({})).create_venv(
-            tmp_path / "python.exe", target, system_site_packages=False
+            tmp_path / "python.exe", target, system_site_packages=False, cancel=CancelToken()
         )
 
     assert error.value.kind is ErrorKind.INVALID
@@ -81,7 +93,7 @@ def test_create_conda_uses_name_and_version(tmp_path: Path, fake_runner) -> None
         (str(conda), "create", "-y", "-n", "dev", "-c", "defaults", "python=3.12")
     ] = ""
 
-    operations.create_conda("dev", "3.12", CondaChannel.DEFAULTS)
+    operations.create_conda("dev", "3.12", CondaChannel.DEFAULTS, CancelToken())
 
     assert runner.calls == [
         (str(conda), "create", "-y", "-n", "dev", "-c", "defaults", "python=3.12")
@@ -97,7 +109,7 @@ def test_create_conda_installs_python_when_version_omitted(
         (str(conda), "create", "-y", "-n", "dev", "-c", "defaults", "python")
     ] = ""
 
-    operations.create_conda("dev", "", CondaChannel.DEFAULTS)
+    operations.create_conda("dev", "", CondaChannel.DEFAULTS, CancelToken())
 
     assert runner.calls == [
         (str(conda), "create", "-y", "-n", "dev", "-c", "defaults", "python")
@@ -111,7 +123,7 @@ def test_create_conda_uses_selected_channel(tmp_path: Path, fake_runner) -> None
         (str(conda), "create", "-y", "-n", "dev", "-c", "conda-forge", "python=3.12.4")
     ] = ""
 
-    operations.create_conda("dev", "3.12.4", CondaChannel.CONDA_FORGE)
+    operations.create_conda("dev", "3.12.4", CondaChannel.CONDA_FORGE, CancelToken())
 
     assert runner.calls == [
         (str(conda), "create", "-y", "-n", "dev", "-c", "conda-forge", "python=3.12.4")
@@ -167,13 +179,20 @@ def test_list_packages_parses_conda_json(tmp_path: Path, fake_runner) -> None:
     environment = make_environment(tmp_path, EnvKind.CONDA)
     runner.responses[
         (str(conda), "list", "-p", str(environment.path), "--json")
-    ] = json.dumps([{"name": "numpy", "version": "2.0.0"}, {"name": "pip", "version": "24.0"}])
+    ] = json.dumps(
+        [
+            {"name": "numpy", "version": "2.0.0", "channel": "conda-forge"},
+            {"name": "pip", "version": "24.0", "channel": "defaults"},
+            {"name": "requests", "version": "2.32.0", "channel": "pypi"},
+        ]
+    )
 
     packages = operations.list_packages(environment)
 
-    assert [(package.name, package.version) for package in packages] == [
-        ("numpy", "2.0.0"),
-        ("pip", "24.0"),
+    assert [(package.name, package.source) for package in packages] == [
+        ("numpy", PackageSource.CONDA),
+        ("pip", PackageSource.CONDA),
+        ("requests", PackageSource.PYPI),
     ]
 
 
@@ -186,8 +205,8 @@ def test_list_packages_parses_pip_json(tmp_path: Path, fake_runner) -> None:
 
     packages = WindowsOperations(runner).list_packages(environment)
 
-    assert [(package.name, package.version) for package in packages] == [
-        ("requests", "2.32.0")
+    assert [(package.name, package.source) for package in packages] == [
+        ("requests", PackageSource.PYPI)
     ]
 
 
@@ -197,10 +216,32 @@ def test_install_uses_conda_for_conda_environment(tmp_path: Path, fake_runner) -
     environment = make_environment(tmp_path, EnvKind.CONDA)
     lines: list[str] = []
 
-    operations.install(environment, ["numpy", "pandas"], lines.append)
+    operations.install(
+        environment, ["numpy", "pandas"], PackageSource.CONDA, lines.append, CancelToken()
+    )
 
     assert runner.calls == [
         (str(conda), "install", "-y", "-p", str(environment.path), "numpy", "pandas")
+    ]
+
+
+def test_install_uses_pip_for_pypi_source_in_conda_environment(
+    tmp_path: Path, fake_runner
+) -> None:
+    runner = fake_runner({})
+    operations, _conda = make_operations(tmp_path, runner)
+    environment = make_environment(tmp_path, EnvKind.CONDA)
+
+    operations.install(
+        environment,
+        ["some-pypi-only"],
+        PackageSource.PYPI,
+        lambda _line: None,
+        CancelToken(),
+    )
+
+    assert runner.calls == [
+        (str(environment.interpreter), "-m", "pip", "install", "some-pypi-only")
     ]
 
 
@@ -209,7 +250,9 @@ def test_install_uses_pip_for_venv(tmp_path: Path, fake_runner) -> None:
     runner = fake_runner({})
     lines: list[str] = []
 
-    WindowsOperations(runner).install(environment, ["requests"], lines.append)
+    WindowsOperations(runner).install(
+        environment, ["requests"], PackageSource.PYPI, lines.append, CancelToken()
+    )
 
     assert runner.calls == [
         (str(environment.interpreter), "-m", "pip", "install", "requests")
@@ -222,16 +265,56 @@ def test_install_failure_raises_app_error(tmp_path: Path, fake_runner) -> None:
     runner = fake_runner({}, stream_returncodes={command: 1})
 
     with pytest.raises(AppError) as error:
-        WindowsOperations(runner).install(environment, ["broken"], lambda _line: None)
+        WindowsOperations(runner).install(
+            environment, ["broken"], PackageSource.PYPI, lambda _line: None, CancelToken()
+        )
 
     assert error.value.kind is ErrorKind.COMMAND
 
 
-def test_uninstall_uses_pip(tmp_path: Path, fake_runner) -> None:
+def test_uninstall_uses_conda_remove_for_conda_package(tmp_path: Path, fake_runner) -> None:
+    runner = fake_runner({})
+    operations, conda = make_operations(tmp_path, runner)
+    environment = make_environment(tmp_path, EnvKind.CONDA)
+
+    operations.uninstall(
+        environment, Package(name="numpy", version="2.0.0"), lambda _line: None, CancelToken()
+    )
+
+    assert runner.calls == [
+        (str(conda), "remove", "-y", "-p", str(environment.path), "numpy")
+    ]
+
+
+def test_uninstall_uses_pip_for_pypi_package_in_conda_environment(
+    tmp_path: Path, fake_runner
+) -> None:
+    runner = fake_runner({})
+    operations, _conda = make_operations(tmp_path, runner)
+    environment = make_environment(tmp_path, EnvKind.CONDA)
+
+    operations.uninstall(
+        environment,
+        Package(name="requests", version="2.32.0", source=PackageSource.PYPI),
+        lambda _line: None,
+        CancelToken(),
+    )
+
+    assert runner.calls == [
+        (str(environment.interpreter), "-m", "pip", "uninstall", "-y", "requests")
+    ]
+
+
+def test_uninstall_uses_pip_for_venv(tmp_path: Path, fake_runner) -> None:
     environment = make_environment(tmp_path, EnvKind.VENV)
     runner = fake_runner({})
 
-    WindowsOperations(runner).uninstall(environment, "requests", lambda _line: None)
+    WindowsOperations(runner).uninstall(
+        environment,
+        Package(name="requests", version="2.32.0", source=PackageSource.PYPI),
+        lambda _line: None,
+        CancelToken(),
+    )
 
     assert runner.calls == [
         (str(environment.interpreter), "-m", "pip", "uninstall", "-y", "requests")
@@ -241,9 +324,20 @@ def test_uninstall_uses_pip(tmp_path: Path, fake_runner) -> None:
 def test_remove_venv_deletes_directory(tmp_path: Path, fake_runner) -> None:
     environment = make_environment(tmp_path, EnvKind.VENV)
 
-    WindowsOperations(fake_runner({})).remove(environment)
+    WindowsOperations(fake_runner({})).remove(environment, CancelToken())
 
     assert not environment.path.exists()
+
+
+def test_remove_venv_stops_when_cancelled(tmp_path: Path, fake_runner) -> None:
+    environment = make_environment(tmp_path, EnvKind.VENV)
+    cancel = CancelToken()
+    cancel.cancel()
+
+    with pytest.raises(CancelledError):
+        WindowsOperations(fake_runner({})).remove(environment, cancel)
+
+    assert environment.path.exists()
 
 
 def test_remove_conda_invokes_cli_and_cleans_leftovers(tmp_path: Path, fake_runner) -> None:
@@ -254,7 +348,7 @@ def test_remove_conda_invokes_cli_and_cleans_leftovers(tmp_path: Path, fake_runn
         (str(conda), "env", "remove", "-y", "-p", str(environment.path))
     ] = ""
 
-    operations.remove(environment)
+    operations.remove(environment, CancelToken())
 
     assert runner.calls == [
         (str(conda), "env", "remove", "-y", "-p", str(environment.path))
@@ -265,7 +359,7 @@ def test_remove_conda_invokes_cli_and_cleans_leftovers(tmp_path: Path, fake_runn
 def test_rename_venv_moves_directory(tmp_path: Path, fake_runner) -> None:
     environment = make_environment(tmp_path, EnvKind.VENV, name="old")
 
-    WindowsOperations(fake_runner({})).rename(environment, "new")
+    WindowsOperations(fake_runner({})).rename(environment, "new", CancelToken())
 
     assert not environment.path.exists()
     assert (tmp_path / "new").is_dir()
@@ -287,7 +381,7 @@ def test_clone_uses_conda_clone(tmp_path: Path, fake_runner) -> None:
         )
     ] = ""
 
-    operations.clone(environment, "copy")
+    operations.clone(environment, "copy", CancelToken())
 
     assert runner.calls[-1][3] == "--clone"
 

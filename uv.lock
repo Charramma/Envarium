@@ -30,10 +30,20 @@ wheels = [
 ]
 
 [[package]]
+name = "configupdater"
+version = "4.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e4/05/ccc747482c66f6178637ba40f31ca419dd26e7e922cf807be49a34cee496/configupdater-4.2.tar.gz", hash = "sha256:b1ae72b09870365a00fc89068d233404ead65b9cf90b75ea2198408fe24b4a76", size = 151021, upload-time = "2026-12-05T11:47:03.208Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/cf/45/a254b8db2e8505bde5198730b2b948e71b5f8f577064bcd82816602c993f/configupdater-4.2-py3-none-any.whl", hash = "sha256:20d8803f61bee61bee7120450ce21f57a7536ae3ce10e773f427191c09cd88e4", size = 38002, upload-time = "2026-12-05T11:47:01.981Z" },
+]
+
+[[package]]
 name = "envarium"
-version = "0.1.1"
+version = "0.1.2"
 source = { editable = "." }
 dependencies = [
+    { name = "configupdater" },
     { name = "platformdirs" },
     { name = "pydantic" },
     { name = "pyside6-essentials" },
@@ -48,6 +58,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "configupdater", specifier = ">=4.2" },
     { name = "platformdirs", specifier = ">=4.3" },
     { name = "pydantic", specifier = ">=2.9" },
     { name = "pyside6-essentials", specifier = ">=6.8" },

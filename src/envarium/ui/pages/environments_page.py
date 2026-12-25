@@ -184,7 +184,7 @@ class EnvironmentsPage(QWidget):
         self._refresh_button.setEnabled(False)
         self._set_status("正在扫描环境…")
         self._runner.submit(
-            self._service.refresh,
+            lambda _cancel: self._service.refresh(),
             on_done=self._on_refreshed,
             on_error=self._on_refresh_failed,
         )
@@ -255,6 +255,10 @@ class EnvironmentsPage(QWidget):
         self._copy_path_action = self._make_action(
             "复制路径", lambda: self._controller.copy_path(self._current)
         )
+        self._copy_activation_action = self._make_action(
+            "复制激活命令",
+            lambda: self._controller.copy_activation_command(self._current),
+        )
         self._packages_action = self._make_action(
             "包管理", lambda: self._controller.manage_packages(self._current)
         )
@@ -279,6 +283,7 @@ class EnvironmentsPage(QWidget):
         self._actions = [
             self._terminal_action,
             self._copy_path_action,
+            self._copy_activation_action,
             self._packages_action,
             self._rename_action,
             self._clone_action,
@@ -322,7 +327,7 @@ class EnvironmentsPage(QWidget):
             return
         snapshot = list(self._environments)
         self._runner.submit(
-            lambda: self._service.measure(snapshot),
+            lambda _cancel: self._service.measure(snapshot),
             on_done=self._on_metrics_ready,
         )
 
@@ -418,6 +423,7 @@ class EnvironmentsPage(QWidget):
         usable = has_selection and environment.available
         self._terminal_action.setEnabled(usable)
         self._copy_path_action.setEnabled(has_selection)
+        self._copy_activation_action.setEnabled(usable)
         self._packages_action.setEnabled(usable)
         self._rename_action.setEnabled(usable and environment.renamable)
         self._clone_action.setEnabled(usable and environment.cloneable)
@@ -440,7 +446,7 @@ class EnvironmentsPage(QWidget):
 
     def _load_packages(self, environment: Environment) -> None:
         self._runner.submit(
-            lambda: self._package_service.list(environment),
+            lambda _cancel: self._package_service.list(environment),
             on_done=lambda packages: self._on_packages(environment, packages),
             on_error=lambda error: self._on_packages_failed(environment, error),
         )

@@ -13,10 +13,12 @@ from envarium.infrastructure.config_store import ConfigStore
 from envarium.infrastructure.logging_setup import configure_logging
 from envarium.infrastructure.run_log import RunLog
 from envarium.infrastructure.subprocess_runner import SubprocessRunner
+from envarium.platforms.windows.mirror_config import WindowsMirrorConfig
 from envarium.platforms.windows.operations import WindowsOperations
 from envarium.platforms.windows.provider import WindowsProvider
 from envarium.platforms.windows.runtime import WindowsRuntimeProbe
 from envarium.services.environment_service import EnvironmentService
+from envarium.services.mirror_service import MirrorService
 from envarium.services.overview_service import OverviewService
 from envarium.services.package_service import PackageService
 from envarium.ui.main_window import MainWindow
@@ -48,10 +50,12 @@ def main() -> int:
     )
     overview_service = OverviewService(WindowsRuntimeProbe(runner))
     package_service = PackageService(operations)
+    mirror_service = MirrorService(WindowsMirrorConfig(runner))
     window = MainWindow(
         environment_service,
         overview_service,
         package_service,
+        mirror_service,
         config_store,
         config,
         run_log,

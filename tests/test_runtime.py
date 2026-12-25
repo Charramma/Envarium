@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from envarium.core.cancellation import CancelToken
 from envarium.core.errors import AppError
 from envarium.core.models import Environment, EnvKind
 from envarium.platforms.windows.runtime import (
@@ -99,7 +100,9 @@ def test_upgrade_pip_raises_when_command_fails(tmp_path: Path, fake_runner) -> N
     )
 
     with pytest.raises(AppError):
-        WindowsRuntimeProbe(runner).upgrade_pip(interpreter, lambda _line: None)
+        WindowsRuntimeProbe(runner).upgrade_pip(
+            interpreter, lambda _line: None, CancelToken()
+        )
 
 
 def test_upgrade_conda_updates_base_environment(tmp_path: Path, fake_runner) -> None:
@@ -110,7 +113,7 @@ def test_upgrade_conda_updates_base_environment(tmp_path: Path, fake_runner) -> 
     runner = fake_runner(stream_lines={command: ["Collecting package metadata"]})
     lines: list[str] = []
 
-    WindowsRuntimeProbe(runner).upgrade_conda(conda, lines.append)
+    WindowsRuntimeProbe(runner).upgrade_conda(conda, lines.append, CancelToken())
 
     assert runner.calls == [command]
     assert lines == ["Collecting package metadata"]
@@ -126,7 +129,9 @@ def test_upgrade_conda_raises_and_mentions_running_terminals(
     runner = fake_runner(stream_returncodes={command: 1})
 
     with pytest.raises(AppError, match="关闭占用 conda"):
-        WindowsRuntimeProbe(runner).upgrade_conda(conda, lambda _line: None)
+        WindowsRuntimeProbe(runner).upgrade_conda(
+            conda, lambda _line: None, CancelToken()
+        )
 
 
 def test_has_externally_managed_marker_detects_pep668_file(tmp_path: Path) -> None:

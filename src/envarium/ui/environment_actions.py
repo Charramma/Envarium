@@ -9,17 +9,17 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QInputDialog,
     QMessageBox,
-    QProgressDialog,
     QWidget,
 )
 
+from envarium.core.cancellation import CancelToken
 from envarium.core.errors import AppError
 from envarium.core.models import Environment, EnvironmentMetrics, EnvKind, ExportFormat
 from envarium.infrastructure.config_store import AppConfig
@@ -30,7 +30,8 @@ from envarium.ui.dialogs import (
     NewEnvironmentDialog,
 )
 from envarium.ui.labels import EXPORT_LABELS
-from envarium.ui.tasks import BackgroundRunner
+from envarium.ui.tasks import BackgroundRunner, JobHandle
+from envarium.ui.widgets.busy_dialog import BusyDialog
 
 
 class EnvironmentActions(QObject):
@@ -53,7 +54,8 @@ class EnvironmentActions(QObject):
         self._config = config
         self._parent = parent
         self._environments = environments
-        self._busy: QProgressDialog | None = None
+        self._busy: BusyDialog | None = None
+        self._job: JobHandle | None = None
 
     def open_terminal(self, environment: Environment | None) -> None:
         if environment is None:
@@ -68,6 +70,18 @@ class EnvironmentActions(QObject):
             return
         QGuiApplication.clipboard().setText(str(environment.path))
 
+    def copy_activation_command(self, environment: Environment | None) -> None:
+        if environment is None:
+            return
+        try:
+            command = self._service.activation_command(
+                environment, self._config.terminal
+            )
+        except AppError as error:
+            QMessageBox.warning(self._parent, "无法生成激活命令", str(error))
+            return
+        QGuiApplication.clipboard().setText(command)
+
     def manage_packages(self, environment: Environment | None) -> None:
         if environment is not None:
             self.manage_packages_requested.emit(environment)
@@ -79,13 +93,15 @@ class EnvironmentActions(QObject):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         request = dialog.request()
-        self._run("正在创建环境…", lambda: self._service.create(request))
+        self._run("正在创建环境…", lambda cancel: self._service.create(request, cancel))
 
     def add(self) -> None:
         directory = QFileDialog.getExistingDirectory(self._parent, "选择环境目录")
         if not directory:
             return
-        self._run("正在添加环境…", lambda: self._service.add_manual(Path(directory)))
+        self._run(
+            "正在添加环境…", lambda _cancel: self._service.add_manual(Path(directory))
+        )
 
     def rename(self, environment: Environment | None) -> None:
         if environment is None:
@@ -106,7 +122,9 @@ class EnvironmentActions(QObject):
             )
             if confirmed != QMessageBox.StandardButton.Yes:
                 return
-        self._run("正在重命名环境…", lambda: self._service.rename(environment, name))
+        self._run(
+            "正在重命名环境…", lambda cancel: self._service.rename(environment, name, cancel)
+        )
 
     def clone(self, environment: Environment | None) -> None:
         if environment is None:
@@ -116,7 +134,9 @@ class EnvironmentActions(QObject):
         )
         if not accepted or not name.strip():
             return
-        self._run("正在克隆环境…", lambda: self._service.clone(environment, name))
+        self._run(
+            "正在克隆环境…", lambda cancel: self._service.clone(environment, name, cancel)
+        )
 
     def export(self, environment: Environment | None) -> None:
         if environment is None:
@@ -137,7 +157,7 @@ class EnvironmentActions(QObject):
         )
         self._run(
             "正在导出环境信息…",
-            lambda: self._service.export(environment, Path(target), export_format),
+            lambda _cancel: self._service.export(environment, Path(target), export_format),
             notify=False,
         )
 
@@ -157,7 +177,7 @@ class EnvironmentActions(QObject):
         metrics = self._service.metrics(environment)
         if metrics is None:
             self._runner.submit(
-                lambda: self._service.measure([environment]),
+                lambda _cancel: self._service.measure([environment]),
                 on_done=lambda measured: self._confirm_delete(
                     environment, measured.get(environment.key)
                 ),
@@ -169,7 +189,7 @@ class EnvironmentActions(QObject):
     def forget(self, environment: Environment | None) -> None:
         if environment is None:
             return
-        self._run("正在移除记录…", lambda: self._service.forget(environment))
+        self._run("正在移除记录…", lambda _cancel: self._service.forget(environment))
 
     def _confirm_delete(
         self, environment: Environment, metrics: EnvironmentMetrics | None
@@ -177,26 +197,28 @@ class EnvironmentActions(QObject):
         dialog = DeleteEnvironmentDialog(environment, metrics, self._parent)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        self._run("正在删除环境…", lambda: self._service.remove(environment))
+        self._run("正在删除环境…", lambda cancel: self._service.remove(environment, cancel))
 
-    def _run(self, label: str, work: Callable[[], object], *, notify: bool = True) -> None:
-        """后台执行并显示模态进度；notify 为真时成功后发出 changed 通知页面刷新。"""
-        busy = QProgressDialog(self._parent)
-        busy.setWindowTitle("Envarium")
-        busy.setLabelText(label)
-        busy.setCancelButton(None)
-        busy.setRange(0, 0)
-        busy.setMinimumDuration(0)
-        busy.setWindowModality(Qt.WindowModality.ApplicationModal)
-        busy.setAutoClose(False)
-        busy.setAutoReset(False)
+    def _run(
+        self, label: str, work: Callable[[CancelToken], object], *, notify: bool = True
+    ) -> None:
+        """后台执行并显示模态进度；notify 为真时结束后发出 changed 通知页面刷新。"""
+        busy = BusyDialog(label, self._parent)
+        busy.cancel_requested.connect(self._cancel_busy)
         busy.show()
         self._busy = busy
-        self._runner.submit(
+        self._job = self._runner.submit(
             work,
             on_done=lambda result: self._finish(result, notify),
             on_error=self._fail,
+            on_cancelled=lambda: self._finish(None, notify),
         )
+
+    def _cancel_busy(self) -> None:
+        if self._job is None or self._busy is None:
+            return
+        self._job.cancel()
+        self._busy.mark_cancelling()
 
     def _finish(self, _result: object, notify: bool) -> None:
         self._close_busy()
@@ -208,6 +230,7 @@ class EnvironmentActions(QObject):
         QMessageBox.critical(self._parent, "操作失败", str(error))
 
     def _close_busy(self) -> None:
+        self._job = None
         if self._busy is None:
             return
         self._busy.close()

@@ -184,7 +184,7 @@ class NewEnvironmentDialog(QDialog):
         self._conda_version.setEnabled(False)
         self._add_disabled_version("正在获取可用版本…")
         self._runner.submit(
-            lambda: self._service.conda_python_versions(channel),
+            lambda _cancel: self._service.conda_python_versions(channel),
             on_done=lambda versions: self._show_conda_versions(channel, versions),
             on_error=lambda error: self._show_conda_versions(
                 channel, [], str(error)
@@ -405,7 +405,7 @@ class CompareDialog(QDialog):
         self._left_combo.setEnabled(False)
         self._right_combo.setEnabled(False)
         self._runner.submit(
-            lambda: self._service.compare(left, right),
+            lambda _cancel: self._service.compare(left, right),
             on_done=self._on_compared,
             on_error=self._on_compare_failed,
         )

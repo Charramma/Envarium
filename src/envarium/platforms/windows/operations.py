@@ -10,17 +10,17 @@ import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
+from envarium.core.cancellation import CancelToken
 from envarium.core.errors import AppError, ErrorKind, classify_os_error
-from envarium.core.mirror_presets import Mirror
 from envarium.core.models import (
     CondaChannel,
     Environment,
     EnvKind,
     Package,
+    PackageSource,
     TerminalKind,
 )
 from envarium.core.ports import LineSink
-from envarium.infrastructure.mirrors import PIP_INI, write_conda_mirror, write_pip_mirror
 from envarium.infrastructure.subprocess_runner import CommandResult, SubprocessRunner
 from envarium.platforms.windows.conda_adapter import find_conda
 from envarium.platforms.windows.filesystem import remove_tree, rename_directory
@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 _CREATE_TIMEOUT = 1200.0
 _QUERY_TIMEOUT = 180.0
+_PACKAGE_TIMEOUT = 1800.0
 _NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
 
 
@@ -38,6 +39,15 @@ def _check(result: CommandResult) -> CommandResult:
     detail = (result.stderr or result.stdout).strip()
     message = f"命令返回码 {result.returncode}：{' '.join(result.command)}"
     raise AppError(message, detail=detail[-2000:])
+
+
+def _load_items(payload: str) -> list[dict[str, object]]:
+    """解析 conda / pip 的包列表 JSON。"""
+    try:
+        items = json.loads(payload)
+    except json.JSONDecodeError as error:
+        raise AppError("无法解析包列表输出。", detail=str(error)) from error
+    return items if isinstance(items, list) else []
 
 
 def _stable_python_versions(payload: str) -> list[str]:
@@ -76,7 +86,12 @@ class WindowsOperations:
         return self._conda().parent.parent
 
     def create_venv(
-        self, interpreter: Path, target: Path, *, system_site_packages: bool
+        self,
+        interpreter: Path,
+        target: Path,
+        *,
+        system_site_packages: bool,
+        cancel: CancelToken,
     ) -> None:
         if target.exists():
             if not target.is_dir():
@@ -90,16 +105,16 @@ class WindowsOperations:
         if system_site_packages:
             command.append("--system-site-packages")
         command.append(target)
-        _check(self._runner.run(command, timeout=_CREATE_TIMEOUT))
+        _check(self._runner.run(command, timeout=_CREATE_TIMEOUT, cancel=cancel))
         logger.info("已创建 venv：%s", target)
 
     def create_conda(
-        self, name: str, python_version: str, channel: CondaChannel
+        self, name: str, python_version: str, channel: CondaChannel, cancel: CancelToken
     ) -> None:
         # conda 不指定包会创建空环境（没有 python.exe），必须显式安装 python
         spec = f"python={python_version}" if python_version else "python"
         command = [self._conda(), "create", "-y", "-n", name, "-c", channel, spec]
-        _check(self._runner.run(command, timeout=_CREATE_TIMEOUT))
+        _check(self._runner.run(command, timeout=_CREATE_TIMEOUT, cancel=cancel))
         logger.info("已创建 conda 环境：%s", name)
 
     def list_conda_python_versions(self, channel: CondaChannel) -> list[str]:
@@ -126,31 +141,34 @@ class WindowsOperations:
             detail=(result.stderr or result.stdout).strip()[-1000:],
         )
 
-    def remove(self, environment: Environment) -> None:
+    def remove(self, environment: Environment, cancel: CancelToken) -> None:
         if environment.kind is EnvKind.CONDA:
             _check(
                 self._runner.run(
                     [self._conda(), "env", "remove", "-y", "-p", str(environment.path)],
                     timeout=_CREATE_TIMEOUT,
+                    cancel=cancel,
                 )
             )
             if environment.path.exists():
                 remove_tree(environment.path)
             return
+        cancel.raise_if_cancelled()
         remove_tree(environment.path)
 
-    def rename(self, environment: Environment, new_name: str) -> None:
+    def rename(self, environment: Environment, new_name: str, cancel: CancelToken) -> None:
         if environment.kind is EnvKind.CONDA:
             _check(
                 self._runner.run(
                     [self._conda(), "rename", "-p", str(environment.path), new_name],
                     timeout=_CREATE_TIMEOUT,
+                    cancel=cancel,
                 )
             )
             return
         rename_directory(environment.path, environment.path.with_name(new_name))
 
-    def clone(self, environment: Environment, new_name: str) -> None:
+    def clone(self, environment: Environment, new_name: str, cancel: CancelToken) -> None:
         _check(
             self._runner.run(
                 [
@@ -163,6 +181,7 @@ class WindowsOperations:
                     new_name,
                 ],
                 timeout=_CREATE_TIMEOUT,
+                cancel=cancel,
             )
         )
         logger.info("已克隆环境：%s -> %s", environment.name, new_name)
@@ -175,7 +194,7 @@ class WindowsOperations:
                     timeout=_QUERY_TIMEOUT,
                 )
             )
-            return self._parse_packages(result.stdout, "name", "version")
+            return self._parse_conda_packages(result.stdout)
 
         result = _check(
             self._runner.run(
@@ -183,39 +202,63 @@ class WindowsOperations:
                 timeout=_QUERY_TIMEOUT,
             )
         )
-        return self._parse_packages(result.stdout, "name", "version")
+        return self._parse_pip_packages(result.stdout)
 
     @staticmethod
-    def _parse_packages(payload: str, name_key: str, version_key: str) -> list[Package]:
-        try:
-            items = json.loads(payload)
-        except json.JSONDecodeError as error:
-            raise AppError("无法解析包列表输出。", detail=str(error)) from error
+    def _parse_conda_packages(payload: str) -> list[Package]:
         return [
             Package(
-                name=str(item.get(name_key, "")),
-                version=str(item.get(version_key, "")),
+                name=str(item.get("name", "")),
+                version=str(item.get("version", "")),
+                source=PackageSource.PYPI
+                if str(item.get("channel", "")).lower() == PackageSource.PYPI.value
+                else PackageSource.CONDA,
             )
-            for item in items
-            if item.get(name_key)
+            for item in _load_items(payload)
+            if item.get("name")
         ]
 
-    def install(self, environment: Environment, specs: Sequence[str], log: LineSink) -> None:
+    @staticmethod
+    def _parse_pip_packages(payload: str) -> list[Package]:
+        return [
+            Package(
+                name=str(item.get("name", "")),
+                version=str(item.get("version", "")),
+                source=PackageSource.PYPI,
+            )
+            for item in _load_items(payload)
+            if item.get("name")
+        ]
+
+    def install(
+        self,
+        environment: Environment,
+        specs: Sequence[str],
+        source: PackageSource,
+        log: LineSink,
+        cancel: CancelToken,
+    ) -> None:
         specs = [spec.strip() for spec in specs if spec.strip()]
         if not specs:
             raise AppError("请填写要安装的包。", kind=ErrorKind.INVALID)
-        if environment.kind is EnvKind.CONDA:
+        if environment.kind is EnvKind.CONDA and source is PackageSource.CONDA:
             command = [self._conda(), "install", "-y", "-p", str(environment.path), *specs]
         else:
             command = [environment.interpreter, "-m", "pip", "install", *specs]
-        self._run_stream(command, environment, log, action="安装")
+        self._run_stream(command, environment, log, action="安装", cancel=cancel)
 
-    def uninstall(self, environment: Environment, name: str, log: LineSink) -> None:
-        if environment.kind is EnvKind.CONDA:
-            command = [self._conda(), "remove", "-y", "-p", str(environment.path), name]
+    def uninstall(
+        self,
+        environment: Environment,
+        package: Package,
+        log: LineSink,
+        cancel: CancelToken,
+    ) -> None:
+        if environment.kind is EnvKind.CONDA and package.source is PackageSource.CONDA:
+            command = [self._conda(), "remove", "-y", "-p", str(environment.path), package.name]
         else:
-            command = [environment.interpreter, "-m", "pip", "uninstall", "-y", name]
-        self._run_stream(command, environment, log, action="卸载")
+            command = [environment.interpreter, "-m", "pip", "uninstall", "-y", package.name]
+        self._run_stream(command, environment, log, action="卸载", cancel=cancel)
 
     def _run_stream(
         self,
@@ -224,9 +267,14 @@ class WindowsOperations:
         log: LineSink,
         *,
         action: str,
+        cancel: CancelToken,
     ) -> None:
         returncode = self._runner.stream(
-            command, on_line=log, cwd=environment.path if environment.path.is_dir() else None
+            command,
+            on_line=log,
+            cwd=environment.path if environment.path.is_dir() else None,
+            timeout=_PACKAGE_TIMEOUT,
+            cancel=cancel,
         )
         if returncode != 0:
             raise AppError(f"{action}失败（返回码 {returncode}），详见上方输出。")
@@ -248,16 +296,6 @@ class WindowsOperations:
         if use_cmd:
             return f'set "PATH={environment.path};%PATH%"'
         return f'$env:Path = "{environment.path};" + $env:Path'
-
-    def configure_mirror(self, mirror: Mirror) -> None:
-        try:
-            write_pip_mirror(mirror.pip_index_url)
-        except OSError as error:
-            raise classify_os_error(error, PIP_INI) from error
-        conda = self._conda_path or find_conda()
-        if conda is not None:
-            write_conda_mirror(self._runner, conda, mirror.conda_channels)
-        logger.info("已切换镜像源：%s", mirror.label)
 
     def open_terminal(self, environment: Environment, terminal: TerminalKind) -> None:
         if not environment.path.is_dir():
