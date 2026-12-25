@@ -1,6 +1,6 @@
 [project]
 name = "envarium"
-version = "0.2.1"
+version = "0.2.2"
 description = "Windows 桌面端 Python 环境发现与管理工具"
 readme = "README.md"
 license = "MIT"
