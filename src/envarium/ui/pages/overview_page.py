@@ -184,8 +184,12 @@ class OverviewPage(QWidget):
             row.addWidget(self._hint(str(toolchain.pip_path)), 1)
         else:
             row.addStretch(1)
+        if toolchain.externally_managed:
+            row.addWidget(self._hint("外部管理的 Python，不支持升级 pip"))
         button = QPushButton("升级 pip")
-        button.setEnabled(toolchain.pip_path is not None)
+        button.setEnabled(
+            toolchain.pip_path is not None and not toolchain.externally_managed
+        )
         button.clicked.connect(
             lambda _checked=False, item=toolchain, target=button: self._upgrade_pip(
                 item, target

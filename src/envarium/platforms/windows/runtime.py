@@ -54,6 +54,11 @@ def parse_conda_version(output: str) -> str:
     return match.group(1) if match else ""
 
 
+def has_externally_managed_marker(prefix: Path) -> bool:
+    """PEP 668：解释器根目录下的 Lib/EXTERNALLY-MANAGED 表示该安装禁止被 pip 修改。"""
+    return (prefix / "Lib" / "EXTERNALLY-MANAGED").is_file()
+
+
 class WindowsRuntimeProbe:
     """实现 RuntimeProbe 协议。"""
 
@@ -74,7 +79,14 @@ class WindowsRuntimeProbe:
             result = self._runner.run([environment.interpreter, "-m", "pip", "--version"])
             version, path = parse_pip_version(result.stdout) if result.ok else ("", None)
             toolchains.append(
-                PythonToolchain(environment=environment, pip_version=version, pip_path=path)
+                PythonToolchain(
+                    environment=environment,
+                    pip_version=version,
+                    pip_path=path,
+                    externally_managed=has_externally_managed_marker(
+                        environment.interpreter.parent
+                    ),
+                )
             )
         return toolchains
 

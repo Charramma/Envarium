@@ -9,6 +9,7 @@ from envarium.core.models import Environment, EnvKind
 from envarium.platforms.windows.runtime import (
     WindowsRuntimeProbe,
     describe_system,
+    has_externally_managed_marker,
     parse_conda_version,
     parse_pip_version,
 )
@@ -99,3 +100,35 @@ def test_upgrade_pip_raises_when_command_fails(tmp_path: Path, fake_runner) -> N
 
     with pytest.raises(AppError):
         WindowsRuntimeProbe(runner).upgrade_pip(interpreter, lambda _line: None)
+
+
+def test_has_externally_managed_marker_detects_pep668_file(tmp_path: Path) -> None:
+    marker = tmp_path / "Lib" / "EXTERNALLY-MANAGED"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("[externally-managed]\n", encoding="utf-8")
+
+    assert has_externally_managed_marker(tmp_path) is True
+
+
+def test_has_externally_managed_marker_is_false_without_file(tmp_path: Path) -> None:
+    assert has_externally_managed_marker(tmp_path) is False
+
+
+def test_python_toolchains_flags_externally_managed_installation(
+    tmp_path: Path, fake_runner
+) -> None:
+    python = make_environment(tmp_path, EnvKind.PYTHON)
+    marker = python.path / "Lib" / "EXTERNALLY-MANAGED"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("[externally-managed]\n", encoding="utf-8")
+    runner = fake_runner(
+        {
+            (str(python.interpreter), "-m", "pip", "--version"): (
+                "pip 25.2 from C:\\Python313\\Lib\\site-packages\\pip (python 3.13)"
+            )
+        }
+    )
+
+    toolchains = WindowsRuntimeProbe(runner).python_toolchains([python])
+
+    assert toolchains[0].externally_managed is True

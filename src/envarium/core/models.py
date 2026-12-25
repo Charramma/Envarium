@@ -140,6 +140,7 @@ class PythonToolchain(BaseModel):
     environment: Environment
     pip_version: str = ""
     pip_path: Path | None = None
+    externally_managed: bool = False
 
 
 class CondaRuntime(BaseModel):
