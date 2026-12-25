@@ -2,6 +2,9 @@
 需求文档.md
 AGENTS.md
 
+# 本地调试脚本
+dev.bat
+
 # Python
 __pycache__/
 *.py[cod]
