@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from envarium.core.mirrors import MIRRORS, Mirror
+from envarium.core.mirror_presets import MIRRORS, Mirror
 from envarium.core.models import TerminalKind
 from envarium.infrastructure.config_store import AppConfig, ConfigStore, Theme
 from envarium.infrastructure.logging_setup import log_directory

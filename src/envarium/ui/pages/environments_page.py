@@ -1,24 +1,18 @@
-"""环境列表页：搜索筛选、异步统计、详情与环境管理操作。"""
+"""环境列表页：搜索筛选、异步统计与详情联动。"""
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from pathlib import Path
 
-from PySide6.QtCore import QModelIndex, QPoint, QSortFilterProxyModel, Qt, Signal
-from PySide6.QtGui import QAction, QGuiApplication
+from PySide6.QtCore import QModelIndex, QPoint, Qt, Signal
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QDialog,
-    QFileDialog,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QMenu,
-    QMessageBox,
-    QProgressDialog,
     QPushButton,
     QStackedWidget,
     QTableView,
@@ -26,71 +20,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from envarium.core.errors import AppError
-from envarium.core.models import (
-    Environment,
-    EnvironmentMetrics,
-    EnvKind,
-    ExportFormat,
-    Package,
-)
+from envarium.core.models import Environment, EnvironmentMetrics, EnvKind, Package
 from envarium.infrastructure.config_store import AppConfig
 from envarium.services.environment_service import EnvironmentService
 from envarium.services.package_service import PackageService
-from envarium.ui.dialogs import (
-    CompareDialog,
-    DeleteEnvironmentDialog,
-    NewEnvironmentDialog,
-)
-from envarium.ui.labels import EXPORT_LABELS, KIND_LABELS
+from envarium.ui.environment_actions import EnvironmentActions
+from envarium.ui.labels import KIND_LABELS
 from envarium.ui.tasks import BackgroundRunner
 from envarium.ui.theme.tokens import Palette
 from envarium.ui.widgets.combo import ComboBox
 from envarium.ui.widgets.detail_panel import DetailPanel
+from envarium.ui.widgets.env_filter import EnvironmentFilter, version_branch
 from envarium.ui.widgets.env_table import (
     COLUMN_KIND,
     SORT_ROLE,
     EnvironmentTableModel,
     KindBadgeDelegate,
 )
-
-
-def _version_branch(version: str) -> str:
-    """版本筛选的粒度：主次版本，例如 3.12.4 -> 3.12。"""
-    return ".".join(version.split(".")[:2])
-
-
-class _EnvironmentFilter(QSortFilterProxyModel):
-    def __init__(self, parent=None) -> None:
-        super().__init__(parent)
-        self._needle = ""
-        self._kind: EnvKind | None = None
-        self._version = ""
-
-    def set_needle(self, needle: str) -> None:
-        self._needle = needle.strip().lower()
-        self.invalidateFilter()
-
-    def set_kind(self, kind: EnvKind | None) -> None:
-        self._kind = kind
-        self.invalidateFilter()
-
-    def set_version(self, version: str) -> None:
-        self._version = version
-        self.invalidateFilter()
-
-    def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
-        environment: Environment = self.sourceModel().environment_at(source_row)
-        if self._kind is not None and environment.kind is not self._kind:
-            return False
-        if self._version and _version_branch(environment.version) != self._version:
-            return False
-        if not self._needle:
-            return True
-        return (
-            self._needle in environment.name.lower()
-            or self._needle in str(environment.path).lower()
-        )
 
 
 class EnvironmentsPage(QWidget):
@@ -118,13 +64,20 @@ class EnvironmentsPage(QWidget):
         self._metrics: EnvironmentMetrics | None = None
         self._packages: list[Package] | None = None
         self._packages_error = ""
-        self._busy: QProgressDialog | None = None
 
         self._model = EnvironmentTableModel(self)
-        self._proxy = _EnvironmentFilter(self)
+        self._proxy = EnvironmentFilter(self)
         self._proxy.setSourceModel(self._model)
         self._proxy.setSortRole(SORT_ROLE)
         self._proxy.setSortCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+
+        self._controller = EnvironmentActions(
+            service, runner, config, self, lambda: self._environments
+        )
+        self._controller.changed.connect(self.refresh)
+        self._controller.manage_packages_requested.connect(
+            self.manage_packages_requested.emit
+        )
 
         title = QLabel("环境")
         title.setObjectName("PageTitle")
@@ -194,8 +147,8 @@ class EnvironmentsPage(QWidget):
         self._kind_filter.currentIndexChanged.connect(self._on_kind_filter_changed)
         self._version_filter.currentIndexChanged.connect(self._on_version_filter_changed)
         self._refresh_button.clicked.connect(self.refresh)
-        self._new_button.clicked.connect(self._create_environment)
-        self._add_button.clicked.connect(self._add_environment)
+        self._new_button.clicked.connect(self._controller.create)
+        self._add_button.clicked.connect(self._controller.add)
         self._table.selectionModel().currentRowChanged.connect(
             self._on_current_row_changed
         )
@@ -287,7 +240,7 @@ class EnvironmentsPage(QWidget):
 
         create_button = QPushButton("新建环境")
         create_button.setObjectName("Primary")
-        create_button.clicked.connect(self._create_environment)
+        create_button.clicked.connect(self._controller.create)
 
         layout.addWidget(empty_title)
         layout.addWidget(empty_hint)
@@ -296,16 +249,34 @@ class EnvironmentsPage(QWidget):
         return widget
 
     def _build_actions(self) -> None:
-        self._terminal_action = self._make_action("打开终端", self._open_terminal)
-        self._copy_path_action = self._make_action("复制路径", self._copy_path)
-        self._packages_action = self._make_action("包管理", self._manage_packages)
-        self._rename_action = self._make_action("重命名", self._rename_current)
-        self._clone_action = self._make_action("克隆", self._clone_current)
-        self._export_action = self._make_action("导出信息…", self._export_current)
-        self._compare_action = self._make_action("环境对比…", self._compare_environments)
-        self._delete_action = self._make_action("删除", self._delete_current, danger=True)
-        self._forget_action = self._make_action("移除记录", self._forget_current)
-        actions = [
+        self._terminal_action = self._make_action(
+            "打开终端", lambda: self._controller.open_terminal(self._current)
+        )
+        self._copy_path_action = self._make_action(
+            "复制路径", lambda: self._controller.copy_path(self._current)
+        )
+        self._packages_action = self._make_action(
+            "包管理", lambda: self._controller.manage_packages(self._current)
+        )
+        self._rename_action = self._make_action(
+            "重命名", lambda: self._controller.rename(self._current)
+        )
+        self._clone_action = self._make_action(
+            "克隆", lambda: self._controller.clone(self._current)
+        )
+        self._export_action = self._make_action(
+            "导出信息…", lambda: self._controller.export(self._current)
+        )
+        self._compare_action = self._make_action(
+            "环境对比…", lambda: self._controller.compare(self._current)
+        )
+        self._delete_action = self._make_action(
+            "删除", lambda: self._controller.delete(self._current), danger=True
+        )
+        self._forget_action = self._make_action(
+            "移除记录", lambda: self._controller.forget(self._current)
+        )
+        self._actions = [
             self._terminal_action,
             self._copy_path_action,
             self._packages_action,
@@ -316,8 +287,7 @@ class EnvironmentsPage(QWidget):
             self._delete_action,
             self._forget_action,
         ]
-        self._actions = actions
-        self._detail.set_actions(actions)
+        self._detail.set_actions(self._actions)
 
     def _make_action(
         self, text: str, slot: Callable[[], None], *, danger: bool = False
@@ -371,7 +341,7 @@ class EnvironmentsPage(QWidget):
         previous = self._version_filter.currentData()
         versions = sorted(
             {
-                _version_branch(environment.version)
+                version_branch(environment.version)
                 for environment in self._environments
                 if environment.version
                 and (kind is None or environment.kind is kind)
@@ -497,196 +467,3 @@ class EnvironmentsPage(QWidget):
         for action in self._actions:
             menu.addAction(action)
         menu.exec(self._table.viewport().mapToGlobal(position))
-
-    def _open_terminal(self) -> None:
-        if self._current is None:
-            return
-        try:
-            self._service.open_terminal(self._current, self._config.terminal)
-        except AppError as error:
-            QMessageBox.warning(self, "无法打开终端", str(error))
-
-    def _copy_path(self) -> None:
-        if self._current is None:
-            return
-        QGuiApplication.clipboard().setText(str(self._current.path))
-
-    def _manage_packages(self) -> None:
-        if self._current is not None:
-            self.manage_packages_requested.emit(self._current)
-
-    def _create_environment(self) -> None:
-        dialog = NewEnvironmentDialog(
-            self._environments, self._service, self._runner, self
-        )
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        request = dialog.request()
-        self._run_operation(
-            "正在创建环境…",
-            lambda: self._service.create(request),
-            on_done=lambda _result: self.refresh(),
-        )
-
-    def _add_environment(self) -> None:
-        directory = QFileDialog.getExistingDirectory(self, "选择环境目录")
-        if not directory:
-            return
-        self._run_operation(
-            "正在添加环境…",
-            lambda: self._service.add_manual(Path(directory)),
-            on_done=lambda _result: self.refresh(),
-        )
-
-    def _rename_current(self) -> None:
-        environment = self._current
-        if environment is None:
-            return
-        name, accepted = QInputDialog.getText(
-            self, "重命名环境", "新名称", text=environment.name
-        )
-        if not accepted or not name.strip():
-            return
-        if environment.kind is EnvKind.VENV:
-            confirmed = QMessageBox.question(
-                self,
-                "重命名 venv",
-                "venv 重命名只会修改目录名，内部记录的基础解释器路径不会更新，"
-                "部分脚本可能失效。是否继续？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if confirmed != QMessageBox.StandardButton.Yes:
-                return
-        self._run_operation(
-            "正在重命名环境…",
-            lambda: self._service.rename(environment, name),
-            on_done=lambda _result: self.refresh(),
-        )
-
-    def _clone_current(self) -> None:
-        environment = self._current
-        if environment is None:
-            return
-        name, accepted = QInputDialog.getText(
-            self, "克隆环境", "新环境名称", text=f"{environment.name}-copy"
-        )
-        if not accepted or not name.strip():
-            return
-        self._run_operation(
-            "正在克隆环境…",
-            lambda: self._service.clone(environment, name),
-            on_done=lambda _result: self.refresh(),
-        )
-
-    def _export_current(self) -> None:
-        environment = self._current
-        if environment is None:
-            return
-        formats = [ExportFormat.REQUIREMENTS, ExportFormat.JSON]
-        if environment.kind is EnvKind.CONDA:
-            formats.insert(1, ExportFormat.CONDA_ENV)
-        target, selected = QFileDialog.getSaveFileName(
-            self,
-            "导出环境信息",
-            str(Path.home() / f"{environment.name}-{formats[0].file_name}"),
-            ";;".join(EXPORT_LABELS[item] for item in formats),
-        )
-        if not target:
-            return
-        export_format = next(
-            (item for item in formats if EXPORT_LABELS[item] == selected), formats[0]
-        )
-        self._run_operation(
-            "正在导出环境信息…",
-            lambda: self._service.export(environment, Path(target), export_format),
-        )
-
-    def _compare_environments(self) -> None:
-        dialog = CompareDialog(
-            self._environments,
-            self._service,
-            self._runner,
-            initial=self._current,
-            parent=self,
-        )
-        dialog.exec()
-
-    def _delete_current(self) -> None:
-        environment = self._current
-        if environment is None:
-            return
-        metrics = self._service.metrics(environment)
-        if metrics is None:
-            self._runner.submit(
-                lambda: self._service.measure([environment]),
-                on_done=lambda measured: self._confirm_delete(
-                    environment, measured.get(environment.key)
-                ),
-                on_error=self._fail_operation,
-            )
-            return
-        self._confirm_delete(environment, metrics)
-
-    def _confirm_delete(
-        self, environment: Environment, metrics: EnvironmentMetrics | None
-    ) -> None:
-        dialog = DeleteEnvironmentDialog(environment, metrics, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        self._run_operation(
-            "正在删除环境…",
-            lambda: self._service.remove(environment),
-            on_done=lambda _result: self.refresh(),
-        )
-
-    def _forget_current(self) -> None:
-        environment = self._current
-        if environment is None:
-            return
-        self._run_operation(
-            "正在移除记录…",
-            lambda: self._service.forget(environment),
-            on_done=lambda _result: self.refresh(),
-        )
-
-    def _run_operation(
-        self,
-        label: str,
-        work: Callable[[], object],
-        on_done: Callable[[object], None] | None = None,
-    ) -> None:
-        busy = QProgressDialog(self)
-        busy.setWindowTitle("Envarium")
-        busy.setLabelText(label)
-        busy.setCancelButton(None)
-        busy.setRange(0, 0)
-        busy.setMinimumDuration(0)
-        busy.setWindowModality(Qt.WindowModality.ApplicationModal)
-        busy.setAutoClose(False)
-        busy.setAutoReset(False)
-        busy.show()
-        self._busy = busy
-        self._runner.submit(
-            work,
-            on_done=lambda result: self._finish_operation(result, on_done),
-            on_error=self._fail_operation,
-        )
-
-    def _finish_operation(
-        self, result: object, on_done: Callable[[object], None] | None
-    ) -> None:
-        self._close_busy()
-        if on_done is not None:
-            on_done(result)
-
-    def _fail_operation(self, error: Exception) -> None:
-        self._close_busy()
-        QMessageBox.critical(self, "操作失败", str(error))
-
-    def _close_busy(self) -> None:
-        if self._busy is None:
-            return
-        self._busy.close()
-        self._busy.deleteLater()
-        self._busy = None

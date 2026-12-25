@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from envarium.core.errors import AppError, ErrorKind, classify_os_error
-from envarium.core.mirrors import Mirror
+from envarium.core.mirror_presets import Mirror
 from envarium.core.models import (
     CondaChannel,
     Environment,
@@ -23,7 +23,7 @@ from envarium.core.models import (
 )
 from envarium.core.ports import EnvironmentOperator, PlatformProvider
 from envarium.infrastructure.config_store import ConfigStore
-from envarium.infrastructure.filesystem import directory_metrics, metrics_signature
+from envarium.platforms.windows.filesystem import directory_metrics, metrics_signature
 from envarium.services.export import render_export
 
 logger = logging.getLogger(__name__)

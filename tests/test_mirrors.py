@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
-from envarium.core.mirrors import MIRRORS
+from envarium.core.mirror_presets import MIRRORS
 from envarium.infrastructure.mirrors import write_conda_mirror, write_pip_mirror
 
 

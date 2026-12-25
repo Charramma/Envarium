@@ -9,7 +9,7 @@ import pytest
 
 from envarium.core.errors import AppError, ErrorKind
 from envarium.core.models import CondaChannel, Environment, EnvKind, TerminalKind
-from envarium.infrastructure.filesystem import (
+from envarium.platforms.windows.filesystem import (
     directory_metrics,
     metrics_signature,
     remove_tree,

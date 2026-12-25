@@ -1,4 +1,8 @@
-"""文件系统采集与目录变更：统计环境占用、删除与重命名目录。"""
+"""Windows 环境目录的文件系统操作：统计、删除与重命名。
+
+`ENV_STATE_DIRS` 编码的是 Windows 上 venv 与 conda 的目录布局，
+删除时的只读重试也是 Windows 行为，因此这些实现属于平台层而非通用基础设施。
+"""
 
 from __future__ import annotations
 
@@ -15,13 +19,13 @@ from envarium.core.models import EnvironmentMetrics
 logger = logging.getLogger(__name__)
 
 # 站点包与元数据目录的时间戳能反映环境内容是否变化，用于校验统计缓存
-_STATE_CANDIDATES = ("Lib/site-packages", "conda-meta")
+ENV_STATE_DIRS = ("Lib/site-packages", "conda-meta")
 
 
 def metrics_signature(path: Path) -> tuple[int, ...]:
     """统计缓存的轻量校验值：环境根目录与内容目录的修改时间。"""
     stamps = [path]
-    stamps.extend(path / candidate for candidate in _STATE_CANDIDATES)
+    stamps.extend(path / candidate for candidate in ENV_STATE_DIRS)
     values: list[int] = []
     for candidate in stamps:
         try:

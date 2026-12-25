@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from envarium.core.errors import AppError, ErrorKind, classify_os_error
-from envarium.core.mirrors import Mirror
+from envarium.core.mirror_presets import Mirror
 from envarium.core.models import (
     CondaChannel,
     Environment,
@@ -20,10 +20,10 @@ from envarium.core.models import (
     TerminalKind,
 )
 from envarium.core.ports import LineSink
-from envarium.infrastructure.filesystem import remove_tree, rename_directory
 from envarium.infrastructure.mirrors import PIP_INI, write_conda_mirror, write_pip_mirror
 from envarium.infrastructure.subprocess_runner import CommandResult, SubprocessRunner
 from envarium.platforms.windows.conda_adapter import find_conda
+from envarium.platforms.windows.filesystem import remove_tree, rename_directory
 
 logger = logging.getLogger(__name__)
 

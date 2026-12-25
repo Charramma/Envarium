@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Protocol
 
-from envarium.core.mirrors import Mirror
+from envarium.core.mirror_presets import Mirror
 from envarium.core.models import (
     CondaChannel,
     CondaRuntime,
