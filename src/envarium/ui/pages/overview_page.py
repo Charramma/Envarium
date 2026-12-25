@@ -9,10 +9,12 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLayout,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -30,9 +32,11 @@ from envarium.core.models import (
 from envarium.core.ports import LineSink
 from envarium.services.environment_service import EnvironmentService
 from envarium.services.overview_service import OverviewService
-from envarium.ui.formatting import format_size
+from envarium.ui.formatting import breakable_path, format_size
 from envarium.ui.labels import KIND_LABELS
 from envarium.ui.tasks import BackgroundRunner, JobHandle
+from envarium.ui.widgets.page_header import PageHeader
+from envarium.ui.widgets.section_card import SectionCard
 
 logger = logging.getLogger(__name__)
 
@@ -78,8 +82,6 @@ class OverviewPage(QWidget):
         self._cleaning_orphans = False
         self._pending_orphan_count = 0
 
-        title = QLabel("概览")
-        title.setObjectName("PageTitle")
         self._status = QLabel()
         self._status.setObjectName("StatusLabel")
         self._cancel_button = QPushButton("取消任务")
@@ -89,36 +91,52 @@ class OverviewPage(QWidget):
         self._refresh_button.setObjectName("Primary")
         self._refresh_button.clicked.connect(self.refresh)
 
-        header = QHBoxLayout()
-        header.setSpacing(10)
-        header.addWidget(title)
-        header.addStretch(1)
-        header.addWidget(self._status)
-        header.addWidget(self._cancel_button)
-        header.addWidget(self._refresh_button)
+        header = PageHeader("概览", "本机 Python 运行时、环境与磁盘占用的统一视图")
+        header.add_action(self._status)
+        header.add_action(self._cancel_button)
+        header.add_action(self._refresh_button)
+
+        system_card = SectionCard("操作系统")
+        python_card = SectionCard("Python 与 pip")
+        conda_card = SectionCard("conda")
+        hygiene_card = SectionCard("卫生清理")
+        usage_card = SectionCard("磁盘占用排行")
+        venv_card = SectionCard("venv 环境")
+        conda_env_card = SectionCard("conda 环境")
+        self._system_body = system_card.body
+        self._python_body = python_card.body
+        self._conda_body = conda_card.body
+        self._hygiene_body = hygiene_card.body
+        self._usage_body = usage_card.body
+        self._venv_body = venv_card.body
+        self._conda_env_body = conda_env_card.body
 
         container = QWidget()
-        sections = QVBoxLayout(container)
-        sections.setContentsMargins(0, 0, 8, 0)
-        sections.setSpacing(14)
-        self._system_body = self._add_section(sections, "操作系统")
-        self._python_body = self._add_section(sections, "Python 与 pip")
-        self._conda_body = self._add_section(sections, "conda")
-        self._hygiene_body = self._add_section(sections, "卫生清理")
-        self._usage_body = self._add_section(sections, "磁盘占用排行")
-        self._venv_body = self._add_section(sections, "venv 环境")
-        self._conda_env_body = self._add_section(sections, "conda 环境")
-        sections.addStretch(1)
+        grid = QGridLayout(container)
+        grid.setContentsMargins(0, 0, 6, 0)
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(16)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        grid.addWidget(system_card, 0, 0)
+        grid.addWidget(python_card, 0, 1)
+        grid.addWidget(hygiene_card, 1, 0)
+        grid.addWidget(usage_card, 1, 1)
+        grid.addWidget(conda_card, 2, 0)
+        grid.addWidget(venv_card, 2, 1)
+        grid.addWidget(conda_env_card, 3, 0, 1, 2)
+        grid.setRowStretch(4, 1)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(container)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
-        layout.addLayout(header)
+        layout.setSpacing(14)
+        layout.addWidget(header)
         layout.addWidget(scroll, 1)
 
     def set_environments(self, environments: Sequence[Environment]) -> None:
@@ -144,21 +162,6 @@ class OverviewPage(QWidget):
             (item.key, item.version, item.available, item.orphaned)
             for item in self._environments
         )
-
-    def _add_section(self, parent: QVBoxLayout, title: str) -> QVBoxLayout:
-        card = QFrame()
-        card.setObjectName("DetailPanel")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(16, 12, 16, 12)
-        layout.setSpacing(8)
-        heading = QLabel(title)
-        heading.setObjectName("SectionTitle")
-        layout.addWidget(heading)
-        body = QVBoxLayout()
-        body.setSpacing(6)
-        layout.addLayout(body)
-        parent.addWidget(card)
-        return body
 
     def _probe(self) -> None:
         self._probe_token += 1
@@ -223,7 +226,7 @@ class OverviewPage(QWidget):
         if self._pip_interpreter is None:
             pip_row.addWidget(self._hint("未检测到可用的 pip。"), 1)
         else:
-            pip_row.addWidget(self._hint(str(self._pip_interpreter)), 1)
+            pip_row.addWidget(self._hint(breakable_path(str(self._pip_interpreter))), 1)
         pip_button = QPushButton("清理 pip 缓存")
         pip_button.setEnabled(self._pip_interpreter is not None and self._job is None)
         pip_button.clicked.connect(
@@ -240,7 +243,7 @@ class OverviewPage(QWidget):
         if self._conda_runtime is None:
             conda_row.addWidget(self._hint("未检测到 conda。"), 1)
         else:
-            conda_row.addWidget(self._hint(str(self._conda_runtime.executable)), 1)
+            conda_row.addWidget(self._hint(breakable_path(str(self._conda_runtime.executable))), 1)
         conda_button = QPushButton("清理 conda 缓存")
         conda_button.setEnabled(self._conda_runtime is not None and self._job is None)
         conda_button.clicked.connect(
@@ -259,7 +262,7 @@ class OverviewPage(QWidget):
         orphan_row.setSpacing(10)
         if orphans:
             orphan_row.addWidget(
-                self._text(f"失效/孤儿环境：{len(orphans)} 个", "SectionTitle")
+                self._text(f"失效/孤儿环境：{len(orphans)} 个", "ItemTitle")
             )
             orphan_row.addStretch(1)
             clean_button = QPushButton("清理记录")
@@ -279,11 +282,13 @@ class OverviewPage(QWidget):
                 )
                 row = QHBoxLayout()
                 row.setSpacing(10)
-                row.addWidget(self._text(environment.name, "SectionTitle"))
-                row.addWidget(self._hint(reason))
+                row.addWidget(self._text(environment.name, "ItemTitle"))
                 row.addStretch(1)
+                reason_label = self._hint(reason)
+                reason_label.setWordWrap(False)
+                row.addWidget(reason_label)
                 body.addLayout(row)
-                body.addWidget(self._hint(str(environment.path)))
+                body.addWidget(self._hint(breakable_path(str(environment.path))))
             if len(orphans) > 5:
                 body.addWidget(self._hint(f"另有 {len(orphans) - 5} 个环境未列出。"))
         else:
@@ -312,23 +317,35 @@ class OverviewPage(QWidget):
             return
         ranked.sort(key=lambda item: item[1], reverse=True)
         total = sum(size for _, size in ranked)
+        largest = ranked[0][1] or 1
         body.addWidget(
             self._text(
                 f"共 {len(ranked)} 个可用环境，合计占用 {format_size(total)}",
-                "SectionTitle",
+                "ItemTitle",
             )
         )
         for environment, size in ranked[:10]:
-            row = QHBoxLayout()
-            row.setSpacing(10)
+            row = QVBoxLayout()
+            row.setSpacing(4)
+            top = QHBoxLayout()
+            top.setSpacing(10)
             name_label = self._text(environment.name)
             name_label.setToolTip(str(environment.path))
-            row.addWidget(name_label)
-            row.addWidget(self._hint(KIND_LABELS[environment.kind]))
-            row.addStretch(1)
+            top.addWidget(name_label)
+            top.addWidget(self._hint(KIND_LABELS[environment.kind]))
+            top.addStretch(1)
             size_label = self._text(format_size(size))
             size_label.setToolTip(str(environment.path))
-            row.addWidget(size_label)
+            top.addWidget(size_label)
+            row.addLayout(top)
+            bar = QProgressBar()
+            bar.setObjectName("UsageBar")
+            bar.setRange(0, 1000)
+            bar.setValue(round(size * 1000 / largest))
+            bar.setTextVisible(False)
+            bar.setFixedHeight(4)
+            bar.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            row.addWidget(bar)
             body.addLayout(row)
         if len(ranked) > 10:
             body.addWidget(
@@ -353,10 +370,10 @@ class OverviewPage(QWidget):
             if index:
                 self._python_body.addWidget(self._separator())
             self._python_body.addWidget(
-                self._text(f"Python {toolchain.environment.version}", "SectionTitle")
+                self._text(f"Python {toolchain.environment.version}", "ItemTitle")
             )
             self._python_body.addWidget(
-                self._hint(str(toolchain.environment.interpreter))
+                self._hint(breakable_path(str(toolchain.environment.interpreter)))
             )
             self._python_body.addLayout(self._pip_row(toolchain))
 
@@ -365,7 +382,7 @@ class OverviewPage(QWidget):
         row.setSpacing(10)
         row.addWidget(self._text(f"pip {toolchain.pip_version or '未检测到 pip'}"))
         if toolchain.pip_path is not None:
-            row.addWidget(self._hint(str(toolchain.pip_path)), 1)
+            row.addWidget(self._hint(breakable_path(str(toolchain.pip_path))), 1)
         else:
             row.addStretch(1)
         if toolchain.externally_managed:
@@ -400,7 +417,7 @@ class OverviewPage(QWidget):
         )
         row.addWidget(button)
         self._conda_body.addLayout(row)
-        self._conda_body.addWidget(self._hint(str(data.conda.executable)))
+        self._conda_body.addWidget(self._hint(breakable_path(str(data.conda.executable))))
 
     def _render_venvs(self, environments: Sequence[Environment]) -> None:
         self._render_environment_list(
@@ -428,11 +445,11 @@ class OverviewPage(QWidget):
                 body.addWidget(self._separator())
             row = QHBoxLayout()
             row.setSpacing(10)
-            row.addWidget(self._text(environment.name, "SectionTitle"))
+            row.addWidget(self._text(environment.name, "ItemTitle"))
             row.addWidget(self._hint(f"Python {environment.version or '未知'}"))
             row.addStretch(1)
             body.addLayout(row)
-            body.addWidget(self._hint(str(environment.path)))
+            body.addWidget(self._hint(breakable_path(str(environment.path))))
 
     def _upgrade_pip(self, toolchain: PythonToolchain) -> None:
         self._start_task(

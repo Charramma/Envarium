@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QRectF, Qt
-from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QStyleOptionViewItem
 
 from envarium.core.models import Environment, EnvironmentMetrics, EnvKind
@@ -70,8 +70,12 @@ class EnvironmentTableModel(QAbstractTableModel):
         return 0 if parent.isValid() else len(HEADERS)
 
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = 0):
-        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+        if orientation != Qt.Orientation.Horizontal:
+            return None
+        if role == Qt.ItemDataRole.DisplayRole:
             return HEADERS[section]
+        if role == Qt.ItemDataRole.TextAlignmentRole and section == COLUMN_SIZE:
+            return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         return None
 
     def data(self, index: QModelIndex, role: int = 0):
@@ -113,6 +117,8 @@ class EnvironmentTableModel(QAbstractTableModel):
                 return "" if environment.available else "0"
             return str(environment.path).lower()
 
+        if role == Qt.ItemDataRole.TextAlignmentRole and column in (COLUMN_SIZE, COLUMN_STATUS):
+            return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         if role == KIND_ROLE and column == COLUMN_KIND:
             return environment.kind
         if role == Qt.ItemDataRole.ToolTipRole:
@@ -152,13 +158,16 @@ class KindBadgeDelegate(QStyledItemDelegate):
         background = QColor(color)
         background.setAlpha(32)
 
-        metrics = QFontMetrics(option.font)
+        font = option.font
+        font.setWeight(QFont.Weight.DemiBold)
+        metrics = QFontMetrics(font)
         badge = QRectF(
-            option.rect.x() + 8,
-            option.rect.center().y() - (metrics.height() + 8) / 2,
-            metrics.horizontalAdvance(text) + 20,
-            metrics.height() + 8,
+            option.rect.x() + 10,
+            option.rect.center().y() - (metrics.height() + 10) / 2,
+            metrics.horizontalAdvance(text) + 22,
+            metrics.height() + 10,
         )
+        painter.setFont(font)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(background)
         painter.drawRoundedRect(badge, badge.height() / 2, badge.height() / 2)

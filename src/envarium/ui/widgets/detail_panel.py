@@ -26,9 +26,9 @@ class DetailPanel(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("DetailPanel")
-        self.setFixedWidth(300)
+        self.setFixedWidth(304)
         self._outer = QVBoxLayout(self)
-        self._outer.setContentsMargins(18, 16, 18, 16)
+        self._outer.setContentsMargins(20, 18, 20, 18)
         self._outer.setSpacing(0)
         self._body: QWidget | None = None
         self._actions: list[QAction] = []
@@ -64,11 +64,12 @@ class DetailPanel(QFrame):
     def _render(self) -> None:
         if self._body is not None:
             self._outer.removeWidget(self._body)
+            self._body.hide()
             self._body.deleteLater()
         body = QWidget()
         layout = QVBoxLayout(body)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(12)
         self._body = body
         self._buttons = []
         self._outer.addWidget(body, 0, Qt.AlignmentFlag.AlignTop)
@@ -86,7 +87,7 @@ class DetailPanel(QFrame):
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
-        grid.setVerticalSpacing(6)
+        grid.setVerticalSpacing(9)
         grid.setColumnStretch(1, 1)
         for row, (key, value) in enumerate(self._rows()):
             key_label = QLabel(key)
@@ -104,9 +105,9 @@ class DetailPanel(QFrame):
 
         if not self._actions:
             return
-        layout.addSpacing(4)
+        layout.addSpacing(2)
         actions = QGridLayout()
-        actions.setSpacing(6)
+        actions.setSpacing(8)
         for index, action in enumerate(self._actions):
             button = QPushButton(action.text())
             if action.property("danger"):

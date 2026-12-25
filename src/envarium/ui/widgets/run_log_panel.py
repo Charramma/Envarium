@@ -30,8 +30,11 @@ class RunLogPanel(QFrame):
         self.setObjectName("RunLogPanel")
         self._run_log = run_log
 
+        dot = QLabel()
+        dot.setObjectName("LogDot")
+        dot.setFixedSize(8, 8)
         title = QLabel("运行日志")
-        title.setObjectName("SectionTitle")
+        title.setObjectName("LogTitle")
 
         self._clear_button = QPushButton("清空")
         self._clear_button.clicked.connect(self._clear)
@@ -40,7 +43,9 @@ class RunLogPanel(QFrame):
         self._toggle_button.toggled.connect(self._on_collapsed)
 
         header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(8)
+        header.addWidget(dot)
         header.addWidget(title)
         header.addStretch(1)
         header.addWidget(self._clear_button)
@@ -55,11 +60,11 @@ class RunLogPanel(QFrame):
         font.setPointSize(9)
         self._body.setFont(font)
         # 40 = 文档上下边距 + 边框与内边距 + 常显的水平滚动条 + 行高取整余量
-        self._body.setFixedHeight(self._body.fontMetrics().lineSpacing() * 6 + 40)
+        self._body.setFixedHeight(self._body.fontMetrics().lineSpacing() * 4 + 40)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 8, 14, 10)
-        layout.setSpacing(6)
+        layout.setContentsMargins(14, 10, 14, 12)
+        layout.setSpacing(8)
         layout.addLayout(header)
         layout.addWidget(self._body)
 

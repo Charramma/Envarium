@@ -16,10 +16,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-_ROW_HEIGHT = 28
+_ROW_HEIGHT = 30
 _TEXT_PADDING = 12
-_INSET = 4
-_RADIUS = 4
+_INSET = 6
+_RADIUS = 6
 _VISIBLE_ROWS = 8
 
 

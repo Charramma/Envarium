@@ -1,4 +1,4 @@
-"""主窗口：顶部菜单栏 + 侧边导航 + 内容区。"""
+"""主窗口：深墨侧边导航 + 内容区 + 底部运行日志。"""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ class MainWindow(QMainWindow):
 
         self._runner = BackgroundRunner(self)
         self._palette = palette_for(config.theme)
-        self._sidebar = Sidebar(("概览", "环境", "包管理"), __version__)
+        self._sidebar = Sidebar(("概览", "环境", "包管理"), ("设置", "关于"), __version__)
         self._stack = QStackedWidget()
         self._overview_page = OverviewPage(overview_service, environment_service, self._runner)
         self._environments_page = EnvironmentsPage(
@@ -79,8 +79,8 @@ class MainWindow(QMainWindow):
 
         content = QWidget()
         content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(20, 16, 20, 16)
-        content_layout.setSpacing(12)
+        content_layout.setContentsMargins(24, 18, 24, 16)
+        content_layout.setSpacing(14)
         content_layout.addWidget(self._stack, 1)
         content_layout.addWidget(self._run_log_panel)
 
@@ -92,12 +92,6 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(self._sidebar)
         root_layout.addWidget(content, 1)
         self.setCentralWidget(root)
-
-        menu_bar = self.menuBar()
-        settings_action = menu_bar.addAction("设置")
-        about_action = menu_bar.addAction("关于")
-        settings_action.triggered.connect(lambda: self._show_page(self._settings_page))
-        about_action.triggered.connect(lambda: self._show_page(self._about_page))
 
         self._packages_page.set_environments(self._environments_page.environments())
         self._overview_page.set_environments(self._environments_page.environments())
@@ -119,10 +113,6 @@ class MainWindow(QMainWindow):
     def _open_packages(self, environment: Environment) -> None:
         self._packages_page.show_environment(environment)
         self._sidebar.select(2)
-
-    def _show_page(self, page: QWidget) -> None:
-        self._stack.setCurrentWidget(page)
-        self._sidebar.clear_selection()
 
     def _on_theme_changed(self, theme: Theme) -> None:
         app = QApplication.instance()

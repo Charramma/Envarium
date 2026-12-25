@@ -37,6 +37,7 @@ from envarium.ui.widgets.env_table import (
     EnvironmentTableModel,
     KindBadgeDelegate,
 )
+from envarium.ui.widgets.page_header import PageHeader
 
 
 class EnvironmentsPage(QWidget):
@@ -80,9 +81,6 @@ class EnvironmentsPage(QWidget):
             self.manage_packages_requested.emit
         )
 
-        title = QLabel("环境")
-        title.setObjectName("PageTitle")
-
         self._search = QLineEdit()
         self._search.setPlaceholderText("搜索名称或路径")
         self._search.setClearButtonEnabled(True)
@@ -107,15 +105,13 @@ class EnvironmentsPage(QWidget):
         self._status = QLabel()
         self._status.setObjectName("StatusLabel")
 
-        header = QHBoxLayout()
-        header.setSpacing(10)
-        header.addWidget(title)
-        header.addStretch(1)
-        header.addWidget(self._status)
-        header.addWidget(self._refresh_button)
+        header = PageHeader("环境", "发现并管理本机 Python 解释器、venv 与 conda 环境")
+        header.add_action(self._status)
+        header.add_action(self._refresh_button)
 
         toolbar = QHBoxLayout()
-        toolbar.setSpacing(10)
+        toolbar.setContentsMargins(0, 0, 0, 0)
+        toolbar.setSpacing(8)
         toolbar.addWidget(self._search)
         toolbar.addWidget(self._kind_filter)
         toolbar.addWidget(self._version_filter)
@@ -133,14 +129,15 @@ class EnvironmentsPage(QWidget):
         self._build_actions()
 
         left = QVBoxLayout()
-        left.setSpacing(12)
-        left.addLayout(header)
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(14)
+        left.addWidget(header)
         left.addLayout(toolbar)
         left.addWidget(self._stack, 1)
 
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(16)
+        root.setSpacing(18)
         root.addLayout(left, 1)
         root.addWidget(self._detail)
 
@@ -204,28 +201,29 @@ class EnvironmentsPage(QWidget):
         table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         table.customContextMenuRequested.connect(self._show_context_menu)
         table.verticalHeader().setVisible(False)
-        table.verticalHeader().setDefaultSectionSize(36)
+        table.verticalHeader().setDefaultSectionSize(38)
         table.sortByColumn(0, Qt.SortOrder.AscendingOrder)
         table.setItemDelegateForColumn(COLUMN_KIND, KindBadgeDelegate(palette, table))
 
         header = table.horizontalHeader()
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         for column in (1, 2, 3, 4, 5):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
-        table.setColumnWidth(0, 140)
-        table.setColumnWidth(1, 78)
+        table.setColumnWidth(0, 128)
+        table.setColumnWidth(1, 80)
         table.setColumnWidth(2, 88)
-        table.setColumnWidth(3, 78)
-        table.setColumnWidth(4, 110)
-        table.setColumnWidth(5, 54)
+        table.setColumnWidth(3, 86)
+        table.setColumnWidth(4, 146)
+        table.setColumnWidth(5, 72)
         return table
 
     def _build_empty_state(self) -> QWidget:
         widget = QWidget()
         layout = QVBoxLayout(widget)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.setSpacing(8)
+        layout.setSpacing(10)
 
         empty_title = QLabel("还没有发现 Python 环境")
         empty_title.setObjectName("EmptyTitle")

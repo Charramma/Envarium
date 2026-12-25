@@ -5,14 +5,15 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
-    QPlainTextEdit,
     QPushButton,
     QTableView,
     QVBoxLayout,
@@ -34,6 +35,7 @@ from envarium.ui.formatting import format_size
 from envarium.ui.labels import KIND_LABELS, PACKAGE_SOURCE_LABELS
 from envarium.ui.tasks import BackgroundRunner, JobHandle
 from envarium.ui.widgets.combo import ComboBox
+from envarium.ui.widgets.page_header import PageHeader
 
 _HEADERS = ("名称", "版本", "大小", "来源")
 _SIZE_COLUMN = 2
@@ -45,6 +47,8 @@ class PackageTableModel(QAbstractTableModel):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._packages: list[Package] = []
+        self._mono = QFont("Consolas")
+        self._mono.setPointSize(10)
 
     def package_at(self, row: int) -> Package:
         return self._packages[row]
@@ -61,8 +65,12 @@ class PackageTableModel(QAbstractTableModel):
         return 0 if parent.isValid() else len(_HEADERS)
 
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = 0):
-        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+        if orientation != Qt.Orientation.Horizontal:
+            return None
+        if role == Qt.ItemDataRole.DisplayRole:
             return _HEADERS[section]
+        if role == Qt.ItemDataRole.TextAlignmentRole and section == _SIZE_COLUMN:
+            return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         return None
 
     def data(self, index: QModelIndex, role: int = 0):
@@ -81,6 +89,8 @@ class PackageTableModel(QAbstractTableModel):
             return PACKAGE_SOURCE_LABELS[package.source]
         if role == Qt.ItemDataRole.TextAlignmentRole and index.column() == _SIZE_COLUMN:
             return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        if role == Qt.ItemDataRole.FontRole and index.column() in (1, _SIZE_COLUMN):
+            return self._mono
         if role == Qt.ItemDataRole.ToolTipRole:
             if index.column() == _SIZE_COLUMN:
                 if package.size_bytes is None:
@@ -139,11 +149,8 @@ class PackagesPage(QWidget):
         self._versions_key: PackageKey | None = None
         self._versions_failed = False
 
-        title = QLabel("包管理")
-        title.setObjectName("PageTitle")
-
         self._combo = ComboBox()
-        self._combo.setMinimumWidth(340)
+        self._combo.setMinimumWidth(360)
 
         self._refresh_button = QPushButton("刷新")
         self._update_all_button = QPushButton("全部更新")
@@ -174,9 +181,10 @@ class PackagesPage(QWidget):
         self._table.setAlternatingRowColors(True)
         self._table.setSortingEnabled(True)
         self._table.verticalHeader().setVisible(False)
-        self._table.verticalHeader().setDefaultSectionSize(32)
+        self._table.verticalHeader().setDefaultSectionSize(38)
         self._table.sortByColumn(0, Qt.SortOrder.AscendingOrder)
         header = self._table.horizontalHeader()
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(_SIZE_COLUMN, QHeaderView.ResizeMode.Fixed)
@@ -204,34 +212,35 @@ class PackagesPage(QWidget):
         self._cancel_button = QPushButton("取消")
         self._cancel_button.setVisible(False)
 
-        log_label = QLabel("操作日志")
-        log_label.setObjectName("SectionTitle")
-        self._log = QPlainTextEdit()
-        self._log.setReadOnly(True)
-        self._log.setMaximumHeight(180)
-        self._log.setPlaceholderText("安装、升级、卸载等操作的命令输出会显示在这里。")
-
+        environment_label = QLabel("当前环境")
+        environment_label.setObjectName("FieldLabel")
         environment_row = QHBoxLayout()
-        environment_row.setSpacing(10)
+        environment_row.setContentsMargins(0, 0, 0, 0)
+        environment_row.setSpacing(8)
+        environment_row.addWidget(environment_label)
         environment_row.addWidget(self._combo)
         environment_row.addWidget(self._refresh_button)
         environment_row.addWidget(self._update_all_button)
         environment_row.addStretch(1)
-        environment_row.addWidget(self._status)
 
         search_row = QHBoxLayout()
-        search_row.setSpacing(10)
+        search_row.setContentsMargins(0, 0, 0, 0)
+        search_row.setSpacing(8)
         search_row.addWidget(self._search)
         search_row.addStretch(1)
 
-        install_row = QHBoxLayout()
-        install_row.setSpacing(10)
+        install_bar = QFrame()
+        install_bar.setObjectName("CommandBar")
+        install_row = QHBoxLayout(install_bar)
+        install_row.setContentsMargins(8, 8, 8, 8)
+        install_row.setSpacing(8)
         install_row.addWidget(self._install_input, 1)
         install_row.addWidget(self._source_combo)
         install_row.addWidget(self._install_button)
 
         package_row = QHBoxLayout()
-        package_row.setSpacing(10)
+        package_row.setContentsMargins(0, 0, 0, 0)
+        package_row.setSpacing(8)
         package_row.addWidget(self._version_combo)
         package_row.addWidget(self._apply_version_button)
         package_row.addWidget(self._upgrade_button)
@@ -239,18 +248,19 @@ class PackagesPage(QWidget):
         package_row.addWidget(self._uninstall_button)
         package_row.addWidget(self._cancel_button)
 
+        header = PageHeader("包管理", "查看并管理所选环境中的已安装包")
+        header.add_action(self._status)
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
-        layout.addWidget(title)
+        layout.setSpacing(10)
+        layout.addWidget(header)
         layout.addLayout(environment_row)
         layout.addLayout(search_row)
         layout.addWidget(self._conflict)
         layout.addWidget(self._table, 1)
-        layout.addLayout(install_row)
+        layout.addWidget(install_bar)
         layout.addLayout(package_row)
-        layout.addWidget(log_label)
-        layout.addWidget(self._log)
 
         self._combo.currentIndexChanged.connect(self._on_environment_changed)
         self._refresh_button.clicked.connect(self._reload)
@@ -635,10 +645,9 @@ class PackagesPage(QWidget):
         self._cancel_button.setVisible(True)
         self._update_buttons()
         self._status.setText(f"正在{action}…")
-        self._log.clear()
         self._job = self._runner.submit_stream(
             work,
-            on_line=self._log.appendPlainText,
+            on_line=lambda _line: None,
             on_done=lambda _result: self._on_stream_done(action),
             on_error=self._on_stream_failed,
             on_cancelled=lambda: self._on_stream_cancelled(),
